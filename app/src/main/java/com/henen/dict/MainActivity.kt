@@ -1,9 +1,12 @@
 package com.henen.dict
 
+import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
@@ -12,6 +15,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -33,10 +37,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.zip.Inflater
 
 data class DictEntry(
     val word: String,
@@ -50,7 +59,8 @@ data class DictSource(
     val name: String,
     val format: String,
     var enabled: Boolean = true,
-    val entries: MutableList<DictEntry> = mutableListOf()
+    val entries: MutableList<DictEntry> = mutableListOf(),
+    val warnings: MutableList<String> = mutableListOf()
 )
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
@@ -65,23 +75,25 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
-    private var fontSizeSp = 16
-    private var lineHeightPct = 150
+    private var fontSizeSp = 17
+    private var lineHeightPct = 155
     private var searchAllDicts = true
     private var autoPasteClipboard = false
     private var clickWordLookup = true
-    private var darkMode = false
+    private var darkMode = true
 
     private lateinit var rootLayout: LinearLayout
+    private lateinit var headerCard: LinearLayout
+    private lateinit var searchCard: LinearLayout
+    private lateinit var titleView: TextView
     private lateinit var searchInput: EditText
     private lateinit var statusText: TextView
     private lateinit var resultsListView: ListView
     private lateinit var definitionWebView: WebView
-    private lateinit var resultsAdapter: ArrayAdapter<String>
+    private lateinit var resultsAdapter: ArrayAdapter<DictEntry>
 
     private val supportedExtensions = setOf(
-        "mdx", "mdd", "dsl", "xdxf", "ifo", "idx", "dict", "dz",
-        "bgl", "ebp", "epwing", "txt", "tsv", "csv", "json", "xml", "html", "htm"
+        "mdx", "mdd", "dsl", "txt", "tsv", "csv", "json", "html", "htm"
     )
 
     private val folderPicker = registerForActivityResult(
@@ -112,6 +124,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val savedUriStr = prefs.getString("tree_uri", null)
         if (!savedUriStr.isNullOrBlank()) {
             indexDictionariesFromUri(Uri.parse(savedUriStr))
+        } else {
+            showWelcomeHtml()
         }
 
         handleIncomingIntent(intent)
@@ -142,7 +156,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (!incomingText.isNullOrBlank()) {
             val cleanWord = incomingText.lineSequence().firstOrNull()?.trim().orEmpty()
             searchInput.setText(cleanWord)
-            performSearch(cleanWord)
+            performSearch(cleanWord, openFirstIfExact = true)
         } else if (autoPasteClipboard) {
             pasteFromClipboardIfAvailable()
         }
@@ -151,19 +165,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun pasteFromClipboardIfAvailable() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
-        if (!clipText.isNullOrBlank() && clipText.length <= 80) {
+        if (!clipText.isNullOrBlank() && clipText.length <= 100) {
             searchInput.setText(clipText)
-            performSearch(clipText)
+            performSearch(clipText, openFirstIfExact = true)
         }
     }
 
     private fun loadPreferences() {
-        fontSizeSp = prefs.getInt("font_size", 16)
-        lineHeightPct = prefs.getInt("line_height", 150)
+        fontSizeSp = prefs.getInt("font_size", 17)
+        lineHeightPct = prefs.getInt("line_height", 155)
         searchAllDicts = prefs.getBoolean("search_all", true)
         autoPasteClipboard = prefs.getBoolean("auto_paste", false)
         clickWordLookup = prefs.getBoolean("click_word", true)
-        darkMode = prefs.getBoolean("dark_mode", false)
+        darkMode = prefs.getBoolean("dark_mode", true)
 
         prefs.getStringSet("history", emptySet())?.let {
             historyList.clear()
@@ -188,34 +202,65 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .apply()
     }
 
+    private fun makeCardDrawable(bgColor: Int, strokeColor: Int, radiusDp: Float = 14f): GradientDrawable {
+        val density = resources.displayMetrics.density
+        return GradientDrawable().apply {
+            setColor(bgColor)
+            setStroke((1 * density).toInt().coerceAtLeast(1), strokeColor)
+            cornerRadius = radiusDp * density
+        }
+    }
+
+    private fun makeButtonDrawable(bgColor: Int, strokeColor: Int, radiusDp: Float = 10f): GradientDrawable {
+        val density = resources.displayMetrics.density
+        return GradientDrawable().apply {
+            setColor(bgColor)
+            setStroke((1 * density).toInt().coerceAtLeast(1), strokeColor)
+            cornerRadius = radiusDp * density
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     private fun buildUi() {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int): Int = (v * dp).toInt()
+
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setPadding(24, 24, 24, 16)
+            setPadding(px(12), px(12), px(12), px(10))
         }
 
-        val topBar = LinearLayout(this).apply {
+        // Top Header Card
+        headerCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(12), px(8), px(8), px(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
-        val titleView = TextView(this).apply {
+        titleView = TextView(this).apply {
             text = "HenenDict"
             textSize = 20f
+            setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val btnFolder = Button(this).apply {
-            text = "Folder"
+            text = "FOLDER"
+            textSize = 12f
             setOnClickListener { folderPicker.launch(null) }
         }
 
         val btnDicts = Button(this).apply {
-            text = "Dicts"
+            text = "DICTS"
+            textSize = 12f
             setOnClickListener { showDictionariesDialog() }
         }
 
@@ -225,25 +270,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setOnClickListener { showOptionsDialog() }
         }
 
-        topBar.addView(titleView)
-        topBar.addView(btnFolder)
-        topBar.addView(btnDicts)
-        topBar.addView(btnMore)
-        rootLayout.addView(topBar)
+        headerCard.addView(titleView)
+        headerCard.addView(btnFolder, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(40)).apply {
+            marginEnd = px(6)
+        })
+        headerCard.addView(btnDicts, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(40)).apply {
+            marginEnd = px(4)
+        })
+        headerCard.addView(btnMore, LinearLayout.LayoutParams(px(40), px(40)))
+        rootLayout.addView(headerCard)
 
-        val searchRow = LinearLayout(this).apply {
+        // Search Card
+        searchCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 12, 0, 8)
+            setPadding(px(10), px(4), px(6), px(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = px(8)
+            }
         }
 
         searchInput = EditText(this).apply {
-            hint = "Search word..."
+            hint = "Type a word to search..."
+            textSize = 16f
+            background = null
+            setPadding(px(6), px(10), px(6), px(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    performSearch(s?.toString().orEmpty())
+                    performSearch(s?.toString().orEmpty(), openFirstIfExact = false)
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
@@ -251,14 +310,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         val btnClear = Button(this).apply {
             text = "×"
+            textSize = 16f
             setOnClickListener {
                 searchInput.setText("")
-                performSearch("")
+                performSearch("", openFirstIfExact = false)
             }
         }
 
         val btnSpeak = Button(this).apply {
             text = "TTS"
+            textSize = 12f
             setOnClickListener {
                 val word = searchInput.text.toString().trim()
                 if (word.isNotEmpty() && ttsReady) {
@@ -267,27 +328,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
 
-        searchRow.addView(searchInput)
-        searchRow.addView(btnClear)
-        searchRow.addView(btnSpeak)
-        rootLayout.addView(searchRow)
+        searchCard.addView(searchInput)
+        searchCard.addView(btnClear, LinearLayout.LayoutParams(px(44), px(38)).apply { marginEnd = px(4) })
+        searchCard.addView(btnSpeak, LinearLayout.LayoutParams(px(52), px(38)))
+        rootLayout.addView(searchCard)
 
+        // Status Line
         statusText = TextView(this).apply {
-            text = "Select dictionary folder or add dictionary files"
-            textSize = 13f
-            setPadding(0, 0, 0, 8)
+            text = "Select dictionary folder to load dictionaries"
+            textSize = 12.5f
+            setPadding(px(4), px(8), px(4), px(6))
         }
         rootLayout.addView(statusText)
 
-        resultsAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_2, android.R.id.text1, mutableListOf())
-        resultsListView = object : ListView(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val limitedHeight = MeasureSpec.makeMeasureSpec(420, MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, limitedHeight)
-            }
-        }
-
-        val customAdapter = object : ArrayAdapter<DictEntry>(
+        // Results ListView
+        resultsAdapter = object : ArrayAdapter<DictEntry>(
             this,
             android.R.layout.simple_list_item_2,
             android.R.id.text1,
@@ -299,45 +354,69 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val t1 = view.findViewById<TextView>(android.R.id.text1)
                 val t2 = view.findViewById<TextView>(android.R.id.text2)
                 t1.text = item?.word ?: ""
-                t2.text = "${item?.dictName ?: ""} (${item?.format ?: ""})"
+                t1.textSize = 15.5f
+                t1.setTypeface(t1.typeface, Typeface.BOLD)
+                t2.text = "${item?.dictName ?: ""}  •  ${item?.format ?: ""}"
+                t2.textSize = 12f
+                if (darkMode) {
+                    t1.setTextColor(Color.parseColor("#F3F4F6"))
+                    t2.setTextColor(Color.parseColor("#93C5FD"))
+                } else {
+                    t1.setTextColor(Color.parseColor("#111827"))
+                    t2.setTextColor(Color.parseColor("#1D4ED8"))
+                }
                 return view
             }
         }
 
-        resultsListView.adapter = customAdapter
-        resultsListView.setOnItemClickListener { _, _, position, _ ->
-            if (position in filteredEntries.indices) {
-                displayEntry(filteredEntries[position])
+        resultsListView = object : ListView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxListHeight = if (filteredEntries.isEmpty()) 0 else px(175)
+                val limitedHeight = MeasureSpec.makeMeasureSpec(maxListHeight, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, limitedHeight)
+            }
+        }.apply {
+            adapter = resultsAdapter
+            setOnItemClickListener { _, _, position, _ ->
+                if (position in filteredEntries.indices) {
+                    displayEntry(filteredEntries[position])
+                }
             }
         }
         rootLayout.addView(resultsListView)
 
+        // Definition WebView
         definitionWebView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            )
+            ).apply {
+                topMargin = px(6)
+                bottomMargin = px(8)
+            }
             settings.javaScriptEnabled = true
             settings.builtInZoomControls = true
             settings.displayZoomControls = false
+            addJavascriptInterface(WordLookupBridge(), "HenenBridge")
         }
         rootLayout.addView(definitionWebView)
 
+        // Bottom Bar
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
 
         val btnHistory = Button(this).apply {
-            text = "History"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "HISTORY"
+            textSize = 12f
             setOnClickListener { showWordListDialog("History", historyList) }
         }
 
         val btnFav = Button(this).apply {
-            text = "Favorites"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "FAVORITES"
+            textSize = 12f
             setOnClickListener {
                 val current = searchInput.text.toString().trim()
                 if (current.isNotEmpty()) {
@@ -356,37 +435,99 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val btnSettings = Button(this).apply {
-            text = "Settings"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "SETTINGS"
+            textSize = 12f
             setOnClickListener { showSettingsDialog() }
         }
 
-        bottomBar.addView(btnHistory)
-        bottomBar.addView(btnFav)
-        bottomBar.addView(btnSettings)
+        bottomBar.addView(btnHistory, LinearLayout.LayoutParams(0, px(42), 1f).apply { marginEnd = px(6) })
+        bottomBar.addView(btnFav, LinearLayout.LayoutParams(0, px(42), 1f).apply { marginEnd = px(6) })
+        bottomBar.addView(btnSettings, LinearLayout.LayoutParams(0, px(42), 1f))
         rootLayout.addView(bottomBar)
 
         setContentView(rootLayout)
+
+        // Style action buttons
+        listOf(btnFolder, btnDicts, btnClear, btnSpeak, btnHistory, btnFav, btnSettings).forEach { b ->
+            b.background = makeButtonDrawable(
+                if (darkMode) Color.parseColor("#1F2937") else Color.parseColor("#E5E7EB"),
+                if (darkMode) Color.parseColor("#374151") else Color.parseColor("#CBD5E1"),
+                10f
+            )
+            b.setTextColor(if (darkMode) Color.parseColor("#F9FAFB") else Color.parseColor("#111827"))
+        }
+    }
+
+    private inner class WordLookupBridge {
+        @JavascriptInterface
+        fun onWordClicked(rawWord: String) {
+            if (!clickWordLookup) return
+            val cleaned = rawWord.replace(Regex("[^A-Za-z0-9'\\-]"), "").trim()
+            if (cleaned.length >= 2) {
+                runOnUiThread {
+                    searchInput.setText(cleaned)
+                    performSearch(cleaned, openFirstIfExact = true)
+                }
+            }
+        }
     }
 
     private fun applyTheme() {
-        if (darkMode) {
-            rootLayout.setBackgroundColor(Color.parseColor("#121212"))
-            statusText.setTextColor(Color.LTGRAY)
-            definitionWebView.setBackgroundColor(Color.parseColor("#121212"))
-        } else {
-            rootLayout.setBackgroundColor(Color.WHITE)
-            statusText.setTextColor(Color.DKGRAY)
-            definitionWebView.setBackgroundColor(Color.WHITE)
-        }
+        val bgMain = if (darkMode) Color.parseColor("#0F172A") else Color.parseColor("#F8FAFC")
+        val cardBg = if (darkMode) Color.parseColor("#1E293B") else Color.parseColor("#FFFFFF")
+        val border = if (darkMode) Color.parseColor("#334155") else Color.parseColor("#CBD5E1")
+        val fgMain = if (darkMode) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
+        val fgSub = if (darkMode) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+
+        rootLayout.setBackgroundColor(bgMain)
+        headerCard.background = makeCardDrawable(cardBg, border, 14f)
+        searchCard.background = makeCardDrawable(cardBg, border, 12f)
+        titleView.setTextColor(fgMain)
+        searchInput.setTextColor(fgMain)
+        searchInput.setHintTextColor(fgSub)
+        statusText.setTextColor(fgSub)
+        definitionWebView.setBackgroundColor(cardBg)
+        resultsAdapter.notifyDataSetChanged()
+    }
+
+    private fun showWelcomeHtml() {
+        val bg = if (darkMode) "#1E293B" else "#FFFFFF"
+        val fg = if (darkMode) "#E2E8F0" else "#1E293B"
+        val accent = if (darkMode) "#60A5FA" else "#2563EB"
+        val html = """
+            <html>
+            <head>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <style>
+                    body { background:$bg; color:$fg; font-family:sans-serif; padding:16px; line-height:1.6; }
+                    h3 { color:$accent; margin-top:0; }
+                    li { margin-bottom:8px; }
+                </style>
+            </head>
+            <body>
+                <h3>HenenDict Ready</h3>
+                <p>Tap <b>FOLDER</b> to select your dictionary folder (.mdx, .dsl, .json, .tsv, .csv, .txt, .html).</p>
+                <ul>
+                    <li>Type in the search box to find matching headwords.</li>
+                    <li>Tap any result to view its formatted entry.</li>
+                    <li>Tap any word inside a definition to look it up when Click-to-Lookup is enabled.</li>
+                </ul>
+            </body>
+            </html>
+        """.trimIndent()
+        definitionWebView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
     }
 
     private fun indexDictionariesFromUri(treeUri: Uri) {
         lifecycleScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) {
+                statusText.text = "Scanning dictionary folder..."
+            }
+
             val rootDoc = DocumentFile.fromTreeUri(this@MainActivity, treeUri)
             if (rootDoc == null || !rootDoc.exists()) {
                 withContext(Dispatchers.Main) {
-                    statusText.text = "Unable to access selected folder. Tap Folder to reselect."
+                    statusText.text = "Cannot access folder. Tap FOLDER to select again."
                 }
                 return@launch
             }
@@ -395,31 +536,36 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             collectFilesRecursively(rootDoc, foundFiles)
 
             val parsedSources = mutableListOf<DictSource>()
-            val combinedEntries = mutableListOf<DictEntry>()
 
             for (file in foundFiles) {
                 val fileName = file.name ?: continue
                 val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
                 if (ext !in supportedExtensions) continue
 
-                val entriesForFile = parseDictionaryFile(file, fileName, ext)
+                val warnings = mutableListOf<String>()
+                val entriesForFile = parseDictionaryFile(file, fileName, ext, warnings)
                 val source = DictSource(
                     uri = file.uri,
                     name = fileName.substringBeforeLast('.'),
                     format = ext.uppercase(Locale.ROOT),
                     enabled = true,
-                    entries = entriesForFile.toMutableList()
+                    entries = entriesForFile.toMutableList(),
+                    warnings = warnings
                 )
                 parsedSources.add(source)
-                combinedEntries.addAll(entriesForFile)
             }
 
             withContext(Dispatchers.Main) {
                 dictSources.clear()
                 dictSources.addAll(parsedSources)
                 rebuildEntriesIndex()
-                statusText.text = "Indexed ${dictSources.size} dictionary files (${allEntries.size} entries)"
-                performSearch(searchInput.text.toString())
+                val warnCount = dictSources.sumOf { it.warnings.size }
+                statusText.text = if (warnCount > 0) {
+                    "Indexed ${dictSources.size} dicts (${allEntries.size} entries) • $warnCount format notices"
+                } else {
+                    "Indexed ${dictSources.size} dicts (${allEntries.size} entries)"
+                }
+                performSearch(searchInput.text.toString(), openFirstIfExact = false)
             }
         }
     }
@@ -434,98 +580,460 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun parseDictionaryFile(file: DocumentFile, fileName: String, ext: String): List<DictEntry> {
+    private fun parseDictionaryFile(
+        file: DocumentFile,
+        fileName: String,
+        ext: String,
+        warnings: MutableList<String>
+    ): List<DictEntry> {
         val dictTitle = fileName.substringBeforeLast('.')
         val fmt = ext.uppercase(Locale.ROOT)
-        val result = mutableListOf<DictEntry>()
 
-        try {
-            contentResolver.openInputStream(file.uri)?.use { input ->
-                val reader = BufferedReader(InputStreamReader(input))
-                val rawText = reader.readText()
-                if (rawText.isBlank()) return emptyList()
-
+        return try {
+            contentResolver.openInputStream(file.uri)?.use { rawStream ->
                 when (ext) {
-                    "json" -> {
-                        try {
-                            val arr = JSONArray(rawText)
-                            for (i in 0 until arr.length()) {
-                                val obj = arr.optJSONObject(i) ?: continue
-                                val w = obj.optString("word").ifBlank { obj.optString("term") }
-                                val d = obj.optString("definition").ifBlank { obj.optString("meaning") }
-                                if (w.isNotBlank()) {
-                                    result.add(DictEntry(w.trim(), dictTitle, fmt, escapeHtml(d)))
-                                }
-                            }
-                        } catch (_: Exception) {
+                    "mdx" -> parseMdxStream(rawStream, dictTitle, warnings)
+                    "json" -> parseJsonStream(rawStream, dictTitle, fmt)
+                    "dsl" -> parseDslStream(rawStream, dictTitle, fmt)
+                    else -> parseTextLinesStream(rawStream, dictTitle, fmt)
+                }
+            } ?: emptyList()
+        } catch (e: Exception) {
+            warnings.add("$dictTitle: ${e.message ?: "parse error"}")
+            emptyList()
+        }
+    }
+
+    private fun readAllBytes(input: InputStream): ByteArray {
+        val buf = BufferedInputStream(input)
+        val out = ByteArrayOutputStream()
+        val chunk = ByteArray(16384)
+        while (true) {
+            val n = buf.read(chunk)
+            if (n <= 0) break
+            out.write(chunk, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun parseMdxStream(
+        input: InputStream,
+        dictTitle: String,
+        warnings: MutableList<String>
+    ): List<DictEntry> {
+        val bytes = readAllBytes(input)
+        if (bytes.size < 16) {
+            warnings.add("$dictTitle: MDX file too small or empty")
+            return emptyList()
+        }
+
+        // MDX header starts with 4-byte big-endian header length, followed by UTF-16LE XML/attributes
+        val headerLen = ByteBuffer.wrap(bytes, 0, 4).order(ByteOrder.BIG_ENDIAN).int
+        if (headerLen <= 0 || 4 + headerLen + 4 > bytes.size) {
+            warnings.add("$dictTitle: invalid MDX header length")
+            return emptyList()
+        }
+
+        val headerBytes = bytes.copyOfRange(4, 4 + headerLen)
+        val headerXml = runCatching {
+            String(headerBytes, StandardCharsets.UTF_16LE)
+        }.getOrElse { "" }
+
+        val charset = detectMdxEncoding(headerXml)
+        var pos = 4 + headerLen + 4 // skip 4-byte adler32 checksum after header
+
+        // Key Header: 4 bytes or 8 bytes depending on version
+        if (pos + 4 > bytes.size) return emptyList()
+        val versionMatch = Regex("""GeneratedByEngineVersion\s*=\s*["']?([\d.]+)["']?""").find(headerXml)
+        val version = versionMatch?.groupValues?.getOrNull(1) ?: "2.0"
+        val isV2OrAbove = version.startsWith("2.") || version.startsWith("3.")
+
+        val keyHeaderLen = if (isV2OrAbove) 8 else 4
+        if (pos + keyHeaderLen + 4 > bytes.size) return emptyList()
+
+        val numKeyBlocks = if (isV2OrAbove) {
+            ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.BIG_ENDIAN).long.toInt()
+        } else {
+            ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+        }
+        pos += keyHeaderLen
+
+        val keyInfoSize = if (isV2OrAbove) 8 else 4
+        val keyInfoBytes = if (isV2OrAbove) {
+            ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.BIG_ENDIAN).long.toInt()
+        } else {
+            ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+        }
+        pos += keyInfoSize
+
+        if (isV2OrAbove && pos + 4 <= bytes.size) {
+            pos += 4 // checksum
+        }
+
+        if (numKeyBlocks <= 0 || numKeyBlocks > 200_000 || keyInfoBytes <= 0 || pos + keyInfoBytes > bytes.size) {
+            warnings.add("$dictTitle: unsupported MDX key block layout")
+            return emptyList()
+        }
+
+        val keyInfoData = bytes.copyOfRange(pos, pos + keyInfoBytes)
+        pos += keyInfoBytes
+
+        // Parse key block sizes from keyInfoData
+        val blockCompSizes = mutableListOf<Long>()
+        val blockDecompSizes = mutableListOf<Long>()
+        var kiPos = 0
+        for (i in 0 until numKeyBlocks) {
+            if (isV2OrAbove) {
+                if (kiPos + 32 > keyInfoData.size) break
+                kiPos += 8 // first entry index
+                kiPos += 8 // last entry index
+                val compSz = ByteBuffer.wrap(keyInfoData, kiPos, 8).order(ByteOrder.BIG_ENDIAN).long
+                kiPos += 8
+                val decompSz = ByteBuffer.wrap(keyInfoData, kiPos, 8).order(ByteOrder.BIG_ENDIAN).long
+                kiPos += 8
+                blockCompSizes.add(compSz)
+                blockDecompSizes.add(decompSz)
+            } else {
+                if (kiPos + 8 > keyInfoData.size) break
+                val compSz = ByteBuffer.wrap(keyInfoData, kiPos, 4).order(ByteOrder.BIG_ENDIAN).int.toLong()
+                kiPos += 4
+                val decompSz = ByteBuffer.wrap(keyInfoData, kiPos, 4).order(ByteOrder.BIG_ENDIAN).int.toLong()
+                kiPos += 4
+                blockCompSizes.add(compSz)
+                blockDecompSizes.add(decompSz)
+            }
+        }
+
+        val keyEntries = mutableListOf<Pair<Long, String>>()
+        var lzoSeen = false
+
+        for (i in blockCompSizes.indices) {
+            val compSz = blockCompSizes[i].toInt()
+            val decompSz = blockDecompSizes[i].toInt()
+            if (compSz <= 0 || pos + compSz > bytes.size) break
+
+            val rawBlock = bytes.copyOfRange(pos, pos + compSz)
+            pos += compSz
+
+            val decompressed = decodeMdxBlock(rawBlock, decompSz) {
+                lzoSeen = true
+            } ?: continue
+
+            extractKeysFromBlock(decompressed, isV2OrAbove, charset, keyEntries)
+        }
+
+        if (lzoSeen && keyEntries.isEmpty()) {
+            warnings.add("$dictTitle: MDX uses LZO compression (not supported yet in pure Kotlin reader)")
+            return emptyList()
+        }
+
+        if (keyEntries.isEmpty()) {
+            warnings.add("$dictTitle: no readable MDX entries decoded")
+            return emptyList()
+        }
+
+        // Record section follows key blocks
+        if (pos + 16 > bytes.size) {
+            return keyEntries.take(2000).map { (_, word) ->
+                DictEntry(word, dictTitle, "MDX", "<p><b>${escapeHtml(word)}</b></p>")
+            }
+        }
+
+        val recCount = if (isV2OrAbove) {
+            ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.BIG_ENDIAN).long.toInt()
+        } else {
+            ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+        }
+        pos += if (isV2OrAbove) 8 else 4
+
+        val recInfoBytes = if (isV2OrAbove) {
+            ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.BIG_ENDIAN).long.toInt()
+        } else {
+            ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+        }
+        pos += if (isV2OrAbove) 8 else 4
+
+        val recDataSize = if (isV2OrAbove) {
+            ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.BIG_ENDIAN).long.toInt()
+        } else {
+            ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+        }
+        pos += if (isV2OrAbove) 8 else 4
+
+        val recTotalSize = if (isV2OrAbove) {
+            ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.BIG_ENDIAN).long.toInt()
+        } else {
+            ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.BIG_ENDIAN).int
+        }
+        pos += if (isV2OrAbove) 8 else 4
+
+        if (recCount <= 0 || recInfoBytes <= 0 || pos + recInfoBytes > bytes.size) {
+            return keyEntries.take(2000).map { (_, word) ->
+                DictEntry(word, dictTitle, "MDX", "<p><b>${escapeHtml(word)}</b></p>")
+            }
+        }
+
+        val recInfoData = bytes.copyOfRange(pos, pos + recInfoBytes)
+        pos += recInfoBytes
+
+        val recPairs = mutableListOf<Pair<Long, Long>>()
+        var riPos = 0
+        for (i in 0 until recCount) {
+            if (isV2OrAbove) {
+                if (riPos + 16 > recInfoData.size) break
+                val cSz = ByteBuffer.wrap(recInfoData, riPos, 8).order(ByteOrder.BIG_ENDIAN).long
+                riPos += 8
+                val dSz = ByteBuffer.wrap(recInfoData, riPos, 8).order(ByteOrder.BIG_ENDIAN).long
+                riPos += 8
+                recPairs.add(cSz to dSz)
+            } else {
+                if (riPos + 8 > recInfoData.size) break
+                val cSz = ByteBuffer.wrap(recInfoData, riPos, 4).order(ByteOrder.BIG_ENDIAN).int.toLong()
+                riPos += 4
+                val dSz = ByteBuffer.wrap(recInfoData, riPos, 4).order(ByteOrder.BIG_ENDIAN).int.toLong()
+                riPos += 4
+                recPairs.add(cSz to dSz)
+            }
+        }
+
+        val recordStreamBuffer = ByteArrayOutputStream()
+        var currentOffset = 0L
+        val blockOffsets = mutableListOf<Triple<Long, Long, Long>>() // streamStart, streamEnd, decompLen
+
+        for ((cSzLong, dSzLong) in recPairs) {
+            val cSz = cSzLong.toInt()
+            val dSz = dSzLong.toInt()
+            if (cSz <= 0 || pos + cSz > bytes.size) break
+            val rawRecBlock = bytes.copyOfRange(pos, pos + cSz)
+            pos += cSz
+
+            val decodedRec = decodeMdxBlock(rawRecBlock, dSz) {
+                lzoSeen = true
+            }
+            if (decodedRec != null) {
+                val startOff = currentOffset
+                recordStreamBuffer.write(decodedRec)
+                currentOffset += decodedRec.size.toLong()
+                blockOffsets.add(Triple(startOff, currentOffset, decodedRec.size.toLong()))
+            }
+        }
+
+        val allRecordsBytes = recordStreamBuffer.toByteArray()
+        if (allRecordsBytes.isEmpty()) {
+            if (lzoSeen) {
+                warnings.add("$dictTitle: MDX records use LZO compression")
+            }
+            return keyEntries.take(2000).map { (_, word) ->
+                DictEntry(word, dictTitle, "MDX", "<p><b>${escapeHtml(word)}</b></p>")
+            }
+        }
+
+        val entries = mutableListOf<DictEntry>()
+        val limit = minOf(keyEntries.size, 8000)
+        for (idx in 0 until limit) {
+            val (offset, word) = keyEntries[idx]
+            if (offset < 0 || offset >= allRecordsBytes.size) continue
+            val nextOffset = if (idx + 1 < keyEntries.size && keyEntries[idx + 1].first > offset) {
+                minOf(keyEntries[idx + 1].first, allRecordsBytes.size.toLong()).toInt()
+            } else {
+                minOf(offset + 8192, allRecordsBytes.size.toLong()).toInt()
+            }
+            val startIdx = offset.toInt()
+            if (nextOffset <= startIdx) continue
+
+            val slice = allRecordsBytes.copyOfRange(startIdx, nextOffset)
+            val cleanDef = String(slice, charset)
+                .replace("\u0000", "")
+                .trim()
+            if (cleanDef.isNotEmpty() && !looksBinaryGarbage(cleanDef)) {
+                entries.add(DictEntry(word, dictTitle, "MDX", cleanDef))
+            }
+        }
+
+        if (entries.isEmpty()) {
+            warnings.add("$dictTitle: MDX records could not be decoded cleanly")
+        }
+        return entries
+    }
+
+    private fun detectMdxEncoding(headerXml: String): Charset {
+        val m = Regex("""Encoding\s*=\s*["']?([A-Za-z0-9_-]+)["']?""", RegexOption.IGNORE_CASE)
+            .find(headerXml)
+        val name = m?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
+        return when (name) {
+            "UTF-16", "UTF-16LE" -> StandardCharsets.UTF_16LE
+            "UTF-16BE" -> StandardCharsets.UTF_16BE
+            "GBK", "GB2312", "GB18030" -> StandardCharsets.UTF_8
+            else -> StandardCharsets.UTF_8
+        }
+    }
+
+    private fun decodeMdxBlock(rawBlock: ByteArray, expectedDecompSize: Int, onLzo: () -> Unit): ByteArray? {
+        if (rawBlock.size < 8) return null
+        val compType = ByteBuffer.wrap(rawBlock, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        val payloadStart = 8 // 4-byte compression type + 4-byte checksum
+        if (payloadStart >= rawBlock.size) return null
+        val payload = rawBlock.copyOfRange(payloadStart, rawBlock.size)
+
+        return when (compType) {
+            0 -> payload // uncompressed
+            1 -> {
+                onLzo()
+                null
+            }
+            2 -> inflateZlib(payload, expectedDecompSize)
+            else -> inflateZlib(payload, expectedDecompSize) ?: payload
+        }
+    }
+
+    private fun inflateZlib(data: ByteArray, expectedSize: Int): ByteArray? {
+        return try {
+            val inflater = Inflater()
+            inflater.setInput(data)
+            val out = ByteArrayOutputStream(if (expectedSize > 0) expectedSize else data.size * 2)
+            val buf = ByteArray(8192)
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buf)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                }
+                out.write(buf, 0, count)
+            }
+            inflater.end()
+            val res = out.toByteArray()
+            if (res.isNotEmpty()) res else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractKeysFromBlock(
+        block: ByteArray,
+        isV2OrAbove: Boolean,
+        charset: Charset,
+        outKeys: MutableList<Pair<Long, String>>
+    ) {
+        var p = 0
+        val stepChar = if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+
+        while (p + (if (isV2OrAbove) 8 else 4) < block.size) {
+            val keyId = if (isV2OrAbove) {
+                ByteBuffer.wrap(block, p, 8).order(ByteOrder.BIG_ENDIAN).long
+            } else {
+                ByteBuffer.wrap(block, p, 4).order(ByteOrder.BIG_ENDIAN).int.toLong()
+            }
+            p += if (isV2OrAbove) 8 else 4
+
+            val startWordPos = p
+            while (p + stepChar <= block.size) {
+                if (stepChar == 2) {
+                    if (block[p] == 0.toByte() && block[p + 1] == 0.toByte()) {
+                        val word = String(block, startWordPos, p - startWordPos, charset).trim()
+                        p += 2
+                        if (word.isNotEmpty() && word.length <= 160 && !looksBinaryGarbage(word)) {
+                            outKeys.add(keyId to word)
                         }
+                        break
                     }
-                    "dsl" -> {
-                        var currentWord: String? = null
-                        val defBuilder = StringBuilder()
-                        rawText.lineSequence().forEach { line ->
-                            if (line.startsWith("#")) return@forEach
-                            if (line.isNotEmpty() && !line[0].isWhitespace()) {
-                                if (currentWord != null) {
-                                    result.add(
-                                        DictEntry(
-                                            currentWord!!.trim(),
-                                            dictTitle,
-                                            fmt,
-                                            defBuilder.toString().replace("\n", "<br>")
-                                        )
-                                    )
-                                    defBuilder.clear()
-                                }
-                                currentWord = line.trim()
-                            } else if (currentWord != null) {
-                                defBuilder.append(escapeHtml(line.trim())).append("\n")
-                            }
+                    p += 2
+                } else {
+                    if (block[p] == 0.toByte()) {
+                        val word = String(block, startWordPos, p - startWordPos, charset).trim()
+                        p += 1
+                        if (word.isNotEmpty() && word.length <= 160 && !looksBinaryGarbage(word)) {
+                            outKeys.add(keyId to word)
                         }
-                        if (currentWord != null) {
-                            result.add(
-                                DictEntry(
-                                    currentWord!!.trim(),
-                                    dictTitle,
-                                    fmt,
-                                    defBuilder.toString().replace("\n", "<br>")
-                                )
-                            )
-                        }
+                        break
                     }
-                    else -> {
-                        rawText.lineSequence().forEach { line ->
-                            val trimmed = line.trim()
-                            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
-                            val parts = when {
-                                trimmed.contains("\t") -> trimmed.split("\t", limit = 2)
-                                trimmed.contains(" :: ") -> trimmed.split(" :: ", limit = 2)
-                                trimmed.contains(" - ") -> trimmed.split(" - ", limit = 2)
-                                else -> listOf(trimmed, trimmed)
-                            }
-                            val w = parts[0].trim()
-                            val def = if (parts.size > 1) parts[1].trim() else w
-                            if (w.isNotBlank() && w.length <= 120) {
-                                result.add(DictEntry(w, dictTitle, fmt, escapeHtml(def)))
-                            }
-                        }
-                    }
+                    p += 1
                 }
             }
-        } catch (_: Exception) {
+            if (p == startWordPos) break
+        }
+    }
+
+    private fun looksBinaryGarbage(s: String): Boolean {
+        if (s.isEmpty()) return true
+        var replacementCount = 0
+        var controlCount = 0
+        for (ch in s) {
+            if (ch == '\uFFFD') replacementCount++
+            if (ch.code < 32 && ch != '\n' && ch != '\r' && ch != '\t') controlCount++
+        }
+        return replacementCount > 1 || controlCount > 2
+    }
+
+    private fun parseJsonStream(input: InputStream, dictTitle: String, fmt: String): List<DictEntry> {
+        val rawText = readAllBytes(input).toString(StandardCharsets.UTF_8).trim()
+        if (rawText.isEmpty()) return emptyList()
+        val list = mutableListOf<DictEntry>()
+        val arr = JSONArray(rawText)
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val w = obj.optString("word").ifBlank { obj.optString("term") }.trim()
+            val d = obj.optString("definition").ifBlank { obj.optString("meaning") }.trim()
+            if (w.isNotEmpty() && d.isNotEmpty()) {
+                list.add(DictEntry(w, dictTitle, fmt, "<p>${escapeHtml(d).replace("\n", "<br>")}</p>"))
+            }
+        }
+        return list
+    }
+
+    private fun parseDslStream(input: InputStream, dictTitle: String, fmt: String): List<DictEntry> {
+        val rawText = readAllBytes(input).toString(StandardCharsets.UTF_8)
+        if (rawText.isBlank()) return emptyList()
+        val entries = mutableListOf<DictEntry>()
+        var currentWord: String? = null
+        val defLines = mutableListOf<String>()
+
+        fun flushEntry() {
+            val w = currentWord?.trim().orEmpty()
+            val body = defLines.joinToString("<br>").trim()
+            if (w.isNotEmpty() && body.isNotEmpty()) {
+                entries.add(DictEntry(w, dictTitle, fmt, body))
+            }
+            defLines.clear()
         }
 
-        if (result.isEmpty()) {
-            result.add(
-                DictEntry(
-                    word = dictTitle,
-                    dictName = dictTitle,
-                    format = fmt,
-                    definitionHtml = "<p>Dictionary file indexed: <b>${escapeHtml(fileName)}</b> (Format: $fmt)</p>"
-                )
-            )
+        rawText.lineSequence().forEach { rawLine ->
+            if (rawLine.startsWith("#")) return@forEach
+            if (rawLine.isNotEmpty() && !rawLine[0].isWhitespace()) {
+                flushEntry()
+                currentWord = rawLine.replace(Regex("""\[/?[a-zA-Z0-9_]+\]"""), "").trim()
+            } else if (currentWord != null) {
+                val cleanedLine = rawLine.trim()
+                    .replace(Regex("""\[/?[a-zA-Z0-9_]+(?:\s+[^\]]*)?\]"""), "")
+                    .replace(Regex("""\{\{[^}]*\}\}"""), "")
+                    .trim()
+                if (cleanedLine.isNotEmpty()) {
+                    defLines.add(escapeHtml(cleanedLine))
+                }
+            }
         }
-        return result
+        flushEntry()
+        return entries
+    }
+
+    private fun parseTextLinesStream(input: InputStream, dictTitle: String, fmt: String): List<DictEntry> {
+        val rawText = readAllBytes(input).toString(StandardCharsets.UTF_8)
+        if (rawText.isBlank()) return emptyList()
+        val entries = mutableListOf<DictEntry>()
+
+        rawText.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
+            val parts = when {
+                trimmed.contains("\t") -> trimmed.split("\t", limit = 2)
+                trimmed.contains(" :: ") -> trimmed.split(" :: ", limit = 2)
+                else -> return@forEach
+            }
+            val w = parts[0].trim()
+            val def = parts.getOrElse(1) { "" }.trim()
+            if (w.isNotEmpty() && def.isNotEmpty() && w.length <= 160) {
+                entries.add(DictEntry(w, dictTitle, fmt, "<p>${escapeHtml(def).replace("\n", "<br>")}</p>"))
+            }
+        }
+        return entries
     }
 
     private fun rebuildEntriesIndex() {
@@ -537,20 +1045,41 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun performSearch(query: String) {
+    private fun performSearch(query: String, openFirstIfExact: Boolean) {
         val q = query.trim().lowercase(Locale.ROOT)
         filteredEntries.clear()
+
         if (q.isEmpty()) {
-            filteredEntries.addAll(allEntries.take(50))
+            filteredEntries.addAll(allEntries.take(40))
         } else {
-            val matches = allEntries.filter {
-                it.word.lowercase(Locale.ROOT).contains(q)
+            val exact = mutableListOf<DictEntry>()
+            val prefix = mutableListOf<DictEntry>()
+            val contains = mutableListOf<DictEntry>()
+
+            for (entry in allEntries) {
+                val lw = entry.word.lowercase(Locale.ROOT)
+                when {
+                    lw == q -> exact.add(entry)
+                    lw.startsWith(q) -> prefix.add(entry)
+                    lw.contains(q) -> contains.add(entry)
+                }
+                if (exact.size + prefix.size + contains.size >= 150) break
             }
-            filteredEntries.addAll(matches.take(150))
+
+            filteredEntries.addAll(exact)
+            filteredEntries.addAll(prefix)
+            filteredEntries.addAll(contains)
+
+            if (openFirstIfExact && exact.isNotEmpty()) {
+                displayEntry(exact.first())
+            }
         }
-        (resultsListView.adapter as? ArrayAdapter<*>)?.notifyDataSetChanged()
+
+        resultsListView.requestLayout()
+        resultsAdapter.notifyDataSetChanged()
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     private fun displayEntry(entry: DictEntry) {
         if (historyList.firstOrNull() != entry.word) {
             historyList.remove(entry.word)
@@ -558,9 +1087,41 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             savePreferences()
         }
 
-        val bg = if (darkMode) "#121212" else "#FFFFFF"
-        val fg = if (darkMode) "#EEEEEE" else "#111111"
-        val accent = if (darkMode) "#64B5F6" else "#1565C0"
+        val bg = if (darkMode) "#1E293B" else "#FFFFFF"
+        val fg = if (darkMode) "#F1F5F9" else "#0F172A"
+        val accent = if (darkMode) "#60A5FA" else "#1D4ED8"
+        val badgeBg = if (darkMode) "#0F172A" else "#EFF6FF"
+
+        val clickScript = if (clickWordLookup) {
+            """
+            document.addEventListener('click', function(e) {
+                var sel = window.getSelection();
+                var text = sel ? sel.toString().trim() : '';
+                if (!text && e.target) {
+                    var range;
+                    if (document.caretRangeFromPoint) {
+                        range = document.caretRangeFromPoint(e.clientX, e.clientY);
+                    } else if (e.rangeParent) {
+                        range = document.createRange();
+                        range.setStart(e.rangeParent, e.rangeOffset || 0);
+                    }
+                    if (range && range.startContainer && range.startContainer.nodeType === Node.TEXT_NODE) {
+                        var t = range.startContainer.textContent || '';
+                        var off = range.startOffset;
+                        var start = off, end = off;
+                        while (start > 0 && /[A-Za-z0-9'\-]/.test(t[start - 1])) start--;
+                        while (end < t.length && /[A-Za-z0-9'\-]/.test(t[end])) end++;
+                        text = t.slice(start, end);
+                    }
+                }
+                if (text && window.HenenBridge && window.HenenBridge.onWordClicked) {
+                    window.HenenBridge.onWordClicked(text);
+                }
+            }, true);
+            """.trimIndent()
+        } else {
+            ""
+        }
 
         val html = """
             <html>
@@ -573,17 +1134,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         font-size: ${fontSizeSp}px;
                         line-height: ${lineHeightPct}%;
                         font-family: sans-serif;
-                        padding: 12px;
+                        padding: 14px;
+                        margin: 0;
                     }
                     .meta {
+                        display: inline-block;
+                        background-color: $badgeBg;
                         color: $accent;
-                        font-size: 0.85em;
-                        margin-bottom: 8px;
+                        font-size: 0.82em;
+                        padding: 4px 10px;
+                        border-radius: 8px;
+                        margin-bottom: 10px;
                     }
                     .headword {
-                        font-size: 1.35em;
+                        font-size: 1.4em;
                         font-weight: bold;
-                        margin-bottom: 10px;
+                        margin-bottom: 12px;
+                        color: $accent;
                     }
                     img {
                         max-width: 100%;
@@ -592,9 +1159,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 </style>
             </head>
             <body>
-                <div class="meta">${escapeHtml(entry.dictName)} · ${escapeHtml(entry.format)}</div>
+                <div class="meta">${escapeHtml(entry.dictName)} • ${escapeHtml(entry.format)}</div>
                 <div class="headword">${escapeHtml(entry.word)}</div>
                 <div class="body">${entry.definitionHtml}</div>
+                <script>$clickScript</script>
             </body>
             </html>
         """.trimIndent()
@@ -604,10 +1172,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun showDictionariesDialog() {
         if (dictSources.isEmpty()) {
-            Toast.makeText(this, "No dictionaries indexed yet. Tap Folder.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "No dictionaries indexed yet. Tap FOLDER.", Toast.LENGTH_SHORT).show()
             return
         }
-        val names = dictSources.map { "${it.name} [${it.format}]" }.toTypedArray()
+        val names = dictSources.map { src ->
+            val warnTag = if (src.warnings.isNotEmpty()) " [Notice]" else ""
+            "${src.name} [${src.format}] (${src.entries.size})$warnTag"
+        }.toTypedArray()
         val checked = dictSources.map { it.enabled }.toBooleanArray()
 
         AlertDialog.Builder(this)
@@ -617,8 +1188,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             .setPositiveButton("Apply") { _, _ ->
                 rebuildEntriesIndex()
-                performSearch(searchInput.text.toString())
+                performSearch(searchInput.text.toString(), openFirstIfExact = false)
                 statusText.text = "Active entries: ${allEntries.size}"
+            }
+            .setNeutralButton("Notices") { _, _ ->
+                val allWarns = dictSources.flatMap { it.warnings }
+                if (allWarns.isEmpty()) {
+                    Toast.makeText(this, "No format warnings", Toast.LENGTH_SHORT).show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("Format Notices")
+                        .setMessage(allWarns.joinToString("\n\n"))
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -655,7 +1238,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 24, 32, 24)
+            setPadding(48, 36, 48, 36)
         }
 
         val fontLabel = TextView(this).apply { text = "Font Size: ${fontSizeSp}sp" }
@@ -691,6 +1274,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             isChecked = autoPasteClipboard
         }
 
+        val cbClickLookup = CheckBox(this).apply {
+            text = "Tap word in definition to look up"
+            isChecked = clickWordLookup
+        }
+
         val cbDark = CheckBox(this).apply {
             text = "Dark theme"
             isChecked = darkMode
@@ -701,6 +1289,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         box.addView(lineLabel)
         box.addView(lineSeek)
         box.addView(cbAutoPaste)
+        box.addView(cbClickLookup)
         box.addView(cbDark)
         scroll.addView(box)
 
@@ -709,6 +1298,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 autoPasteClipboard = cbAutoPaste.isChecked
+                clickWordLookup = cbClickLookup.isChecked
                 darkMode = cbDark.isChecked
                 savePreferences()
                 applyTheme()
@@ -727,7 +1317,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setItems(words.toTypedArray()) { _, which ->
                 val chosen = words[which]
                 searchInput.setText(chosen)
-                performSearch(chosen)
+                performSearch(chosen, openFirstIfExact = true)
             }
             .show()
     }
