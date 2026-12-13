@@ -11,16 +11,20 @@ import android.net.Uri
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -71,6 +75,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val filteredEntries = mutableListOf<DictEntry>()
     private val historyList = mutableListOf<String>()
     private val favoriteWords = linkedSetOf<String>()
+    private val cssRulesList = mutableListOf<String>()
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -81,10 +86,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var autoPasteClipboard = false
     private var clickWordLookup = true
     private var darkMode = true
+    private var selectedDictFilter: String? = null
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var headerCard: LinearLayout
     private lateinit var searchCard: LinearLayout
+    private lateinit var dictChipsContainer: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var searchInput: EditText
     private lateinit var statusText: TextView
@@ -220,6 +227,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(searchInput.windowToken, 0)
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     private fun buildUi() {
         val dp = resources.displayMetrics.density
@@ -295,6 +307,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             hint = "Type a word to search..."
             textSize = 16f
             background = null
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setSingleLine(true)
             setPadding(px(6), px(10), px(6), px(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
@@ -304,6 +319,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                    val q = text.toString().trim()
+                    performSearch(q, openFirstIfExact = true)
+                    if (filteredEntries.isNotEmpty()) {
+                        displayEntry(filteredEntries.first())
+                    }
+                    hideKeyboard()
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
         val btnClear = Button(this).apply {
@@ -331,10 +359,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         searchCard.addView(btnSpeak, LinearLayout.LayoutParams(px(52), px(38)))
         rootLayout.addView(searchCard)
 
+        // Horizontal bar of dictionaries (like MDict / BlueDict list on screen)
+        val chipsScroll = HorizontalScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = px(6)
+            }
+            isHorizontalScrollBarEnabled = false
+        }
+        dictChipsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        chipsScroll.addView(dictChipsContainer)
+        rootLayout.addView(chipsScroll)
+
         statusText = TextView(this).apply {
             text = "Select dictionary folder to load dictionaries"
             textSize = 12.5f
-            setPadding(px(4), px(8), px(4), px(6))
+            setPadding(px(4), px(6), px(4), px(6))
         }
         rootLayout.addView(statusText)
 
@@ -367,7 +412,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         resultsListView = object : ListView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxListHeight = if (filteredEntries.isEmpty()) 0 else px(185)
+                val maxListHeight = if (filteredEntries.isEmpty()) 0 else px(210)
                 val limitedHeight = MeasureSpec.makeMeasureSpec(maxListHeight, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, limitedHeight)
             }
@@ -376,6 +421,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setOnItemClickListener { _, _, position, _ ->
                 if (position in filteredEntries.indices) {
                     displayEntry(filteredEntries[position])
+                    hideKeyboard()
                 }
             }
         }
@@ -451,6 +497,53 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun refreshDictChips() {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int): Int = (v * dp).toInt()
+        dictChipsContainer.removeAllViews()
+
+        if (dictSources.isEmpty()) return
+
+        fun addChip(label: String, filterName: String?) {
+            val active = selectedDictFilter == filterName
+            val btn = Button(this).apply {
+                text = label
+                textSize = 11.5f
+                isAllCaps = false
+                setPadding(px(10), px(4), px(10), px(4))
+                background = makeButtonDrawable(
+                    if (active) Color.parseColor("#2563EB")
+                    else if (darkMode) Color.parseColor("#1E293B") else Color.parseColor("#E2E8F0"),
+                    if (active) Color.parseColor("#60A5FA")
+                    else if (darkMode) Color.parseColor("#334155") else Color.parseColor("#CBD5E1"),
+                    10f
+                )
+                setTextColor(
+                    if (active) Color.WHITE
+                    else if (darkMode) Color.parseColor("#E2E8F0") else Color.parseColor("#0F172A")
+                )
+                setOnClickListener {
+                    selectedDictFilter = filterName
+                    refreshDictChips()
+                    performSearch(searchInput.text.toString(), openFirstIfExact = false)
+                }
+            }
+            dictChipsContainer.addView(
+                btn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(34)).apply {
+                    marginEnd = px(6)
+                }
+            )
+        }
+
+        addChip("All (${allEntries.size})", null)
+        for (src in dictSources) {
+            if (src.enabled) {
+                addChip("${src.name} (${src.entries.size})", src.name)
+            }
+        }
+    }
+
     private inner class WordLookupBridge {
         @JavascriptInterface
         fun onWordClicked(rawWord: String) {
@@ -480,6 +573,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         searchInput.setHintTextColor(fgSub)
         statusText.setTextColor(fgSub)
         definitionWebView.setBackgroundColor(cardBg)
+        refreshDictChips()
         resultsAdapter.notifyDataSetChanged()
     }
 
@@ -502,7 +596,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 <p>Tap <b>FOLDER</b> to select your dictionary folder (.mdx, .dsl, .json, .tsv, .csv, .txt, .html).</p>
                 <ul>
                     <li>All discovered dictionaries are indexed and enabled automatically with no limit.</li>
-                    <li>Type in the search box to find matching headwords across all active dictionaries.</li>
+                    <li>Type in the search box and press Search on your keyboard to find matching headwords.</li>
                     <li>Tap any word inside a definition to look it up when Click-to-Lookup is enabled.</li>
                 </ul>
             </body>
@@ -528,6 +622,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val foundFiles = mutableListOf<DocumentFile>()
             collectFilesRecursively(rootDoc, foundFiles)
 
+            val loadedCss = mutableListOf<String>()
+            for (file in foundFiles) {
+                val name = file.name ?: continue
+                if (name.lowercase(Locale.ROOT).endsWith(".css")) {
+                    runCatching {
+                        contentResolver.openInputStream(file.uri)?.use { ins ->
+                            val cssText = readAllBytes(ins).toString(StandardCharsets.UTF_8)
+                            if (cssText.isNotBlank()) loadedCss.add(cssText)
+                        }
+                    }
+                }
+            }
+
             val parsedSources = mutableListOf<DictSource>()
 
             for (file in foundFiles) {
@@ -549,16 +656,30 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
 
             withContext(Dispatchers.Main) {
+                cssRulesList.clear()
+                cssRulesList.addAll(loadedCss)
                 dictSources.clear()
                 dictSources.addAll(parsedSources)
+                selectedDictFilter = null
                 rebuildEntriesIndex()
+                refreshDictChips()
+
                 val warnCount = dictSources.sumOf { it.warnings.size }
                 statusText.text = if (warnCount > 0) {
                     "Indexed ${dictSources.size} dicts (${allEntries.size} entries) • $warnCount format notices"
                 } else {
                     "Indexed ${dictSources.size} dicts (${allEntries.size} entries)"
                 }
-                performSearch(searchInput.text.toString(), openFirstIfExact = false)
+
+                val currentQuery = searchInput.text.toString().trim()
+                if (currentQuery.isNotEmpty()) {
+                    performSearch(currentQuery, openFirstIfExact = true)
+                } else if (allEntries.isNotEmpty()) {
+                    performSearch("", openFirstIfExact = false)
+                    displayEntry(allEntries.first())
+                } else {
+                    showWelcomeHtml()
+                }
             }
         }
     }
@@ -1129,14 +1250,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val q = query.trim().lowercase(Locale.ROOT)
         filteredEntries.clear()
 
+        val sourcePool = if (selectedDictFilter != null) {
+            allEntries.filter { it.dictName == selectedDictFilter }
+        } else {
+            allEntries
+        }
+
         if (q.isEmpty()) {
-            filteredEntries.addAll(allEntries)
+            filteredEntries.addAll(sourcePool)
         } else {
             val exact = mutableListOf<DictEntry>()
             val prefix = mutableListOf<DictEntry>()
             val contains = mutableListOf<DictEntry>()
 
-            for (entry in allEntries) {
+            for (entry in sourcePool) {
                 val lw = entry.word.lowercase(Locale.ROOT)
                 when {
                     lw == q -> exact.add(entry)
@@ -1170,6 +1297,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val fg = if (darkMode) "#F1F5F9" else "#0F172A"
         val accent = if (darkMode) "#60A5FA" else "#1D4ED8"
         val badgeBg = if (darkMode) "#0F172A" else "#EFF6FF"
+        val externalCss = cssRulesList.joinToString("\n")
 
         val clickScript = if (clickWordLookup) {
             """
@@ -1235,6 +1363,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         max-width: 100%;
                         height: auto;
                     }
+                    $externalCss
                 </style>
             </head>
             <body>
@@ -1267,6 +1396,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             .setPositiveButton("Apply") { _, _ ->
                 rebuildEntriesIndex()
+                refreshDictChips()
                 performSearch(searchInput.text.toString(), openFirstIfExact = false)
                 statusText.text = "Active entries: ${allEntries.size}"
             }
