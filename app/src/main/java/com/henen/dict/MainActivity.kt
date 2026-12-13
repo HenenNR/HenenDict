@@ -873,13 +873,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             while (ip <= n) {
                 if (t >= 64) {
-                    val mPos = out.size - 1 - ((t shr 2) and 7) - ((if (ip < n) (src[ip++].toInt() and 0xFF) else 0) shl 3)
-                    var matchLen = (t shr 5) + 1
-                    if (mPos < 0 || mPos >= out.size) return null
+                    val bNext = if (ip < n) (src[ip++].toInt() and 0xFF) else 0
+                    val mPos = out.size - 1 - ((t shr 2) and 7) - (bNext shl 3)
+                    val matchLen = (t shr 5) + 1
+                    if (mPos < 0 || mPos + matchLen > out.size) return null
                     for (i in 0 until matchLen) {
                         out.add(out[mPos + i])
                     }
-                    t = (src.getOrNull(ip - 1)?.toInt() and 0xFF) and 3
+                    val prevByte = (src.getOrNull(ip - 1)?.toInt() ?: 0) and 0xFF
+                    t = prevByte and 3
                 } else if (t >= 32) {
                     var matchLen = t and 31
                     if (matchLen == 0) {
@@ -894,7 +896,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val b2 = src[ip++].toInt() and 0xFF
                     val mPos = out.size - 1 - ((b1 shr 2) or (b2 shl 6))
                     matchLen += 2
-                    if (mPos < 0 || mPos >= out.size) return null
+                    if (mPos < 0 || mPos + matchLen > out.size) return null
                     for (i in 0 until matchLen) {
                         out.add(out[mPos + i])
                     }
@@ -918,7 +920,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                     val mPos = out.size - mOff
                     matchLen += 2
-                    if (mPos < 0 || mPos >= out.size) return null
+                    if (mPos < 0 || mPos + matchLen > out.size) return null
                     for (i in 0 until matchLen) {
                         out.add(out[mPos + i])
                     }
@@ -942,7 +944,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         val b1 = if (ip < n) (src[ip++].toInt() and 0xFF) else 0
                         val b2 = if (ip < n) (src[ip++].toInt() and 0xFF) else 0
                         val mPos = out.size - 1 - (t shl 2) - (b1 shl 2) - (b2 shl 10)
-                        if (mPos < 0 || mPos >= out.size) return null
+                        if (mPos < 0 || mPos + 3 > out.size) return null
                         out.add(out[mPos])
                         out.add(out[mPos + 1])
                         out.add(out[mPos + 2])
