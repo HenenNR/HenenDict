@@ -3,11 +3,7 @@ package com.henen.dict
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.util.Base64
 import androidx.documentfile.provider.DocumentFile
-import org.anarres.lzo.LzoAlgorithm
-import org.anarres.lzo.LzoDecompressor
-import org.anarres.lzo.LzoLibrary
 import org.json.JSONArray
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -17,6 +13,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -54,14 +51,6 @@ data class RecordBlockMeta(
 )
 
 class DictionaryEngine(private val context: Context) {
-
-    init {
-        runCatching {
-            if (!LzoLibrary.getInstance().isSuccessfullyLoaded) {
-                // LzoLibrary initializes automatically on access
-            }
-        }
-    }
 
     fun scanAndIndex(
         rootDoc: DocumentFile,
@@ -138,8 +127,9 @@ class DictionaryEngine(private val context: Context) {
                 FileInputStream(pfd.fileDescriptor).use { fis ->
                     when (entry.format) {
                         "MDX" -> readMdxDefinition(fis, entry, mediaMap)
-                        "DSL", "DSL.DZ" -> readByteRangeText(fis, entry.recordStart, entry.recordLength, entry.charsetName)
-                        "IFO" -> readByteRangeText(fis, entry.recordStart, entry.recordLength, entry.charsetName)
+                        "DSL", "DSL.DZ", "IFO" -> readByteRangeText(
+                            fis, entry.recordStart, entry.recordLength, entry.charsetName
+                        )
                         else -> "<p>${escapeHtml(entry.word)}</p>"
                     }
                 }
@@ -291,24 +281,22 @@ class DictionaryEngine(private val context: Context) {
                 val kb = ByteBuffer.wrap(keyHeaderRaw).order(ByteOrder.BIG_ENDIAN)
 
                 val numKeyBlocks: Long
-                val numEntries: Long
                 val keyIndexDecompLen: Long
                 val keyIndexCompLen: Long
-                val keyBlocksLen: Long
 
                 if (isV2) {
                     numKeyBlocks = kb.long
-                    numEntries = kb.long
+                    kb.long // numEntries
                     keyIndexDecompLen = kb.long
                     keyIndexCompLen = kb.long
-                    keyBlocksLen = kb.long
-                    pos += 44 // 40 bytes + 4 bytes adler32
+                    kb.long // keyBlocksLen
+                    pos += 44
                 } else {
                     numKeyBlocks = kb.int.toLong()
-                    numEntries = kb.int.toLong()
+                    kb.int // numEntries
                     keyIndexDecompLen = 0L
                     keyIndexCompLen = kb.int.toLong()
-                    keyBlocksLen = kb.int.toLong()
+                    kb.int // keyBlocksLen
                     pos += 16
                 }
 
@@ -319,6 +307,8 @@ class DictionaryEngine(private val context: Context) {
 
                 val blockCompSizes = mutableListOf<Long>()
                 val blockDecompSizes = mutableListOf<Long>()
+                val isUtf16 = charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE
+                val unit = if (isUtf16) 2 else 1
 
                 if (isV2 && keyIndexCompLen > 0 && keyIndexCompLen < 50_000_000) {
                     var keyIndexRaw = readExact(ch, pos, keyIndexCompLen.toInt()) ?: return emptyList()
@@ -337,15 +327,13 @@ class DictionaryEngine(private val context: Context) {
                         val kiBuf = ByteBuffer.wrap(keyIndexDecomp).order(ByteOrder.BIG_ENDIAN)
                         for (i in 0 until numKeyBlocks.toInt()) {
                             if (kiPos + 8 > keyIndexDecomp.size) break
-                            kiPos += 8 // num entries in block
+                            kiPos += 8
                             if (kiPos + 2 > keyIndexDecomp.size) break
-                            val firstLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) *
-                                if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
-                            kiPos += 2 + firstLen + if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+                            val firstLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
+                            kiPos += 2 + firstLen + unit
                             if (kiPos + 2 > keyIndexDecomp.size) break
-                            val lastLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) *
-                                if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
-                            kiPos += 2 + lastLen + if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+                            val lastLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
+                            kiPos += 2 + lastLen + unit
                             if (kiPos + 16 > keyIndexDecomp.size) break
                             val cSz = kiBuf.getLong(kiPos)
                             val dSz = kiBuf.getLong(kiPos + 8)
@@ -356,9 +344,9 @@ class DictionaryEngine(private val context: Context) {
                     }
                 }
 
-                // Fallback when key index is absent or v1
                 if (blockCompSizes.isEmpty()) {
-                    val infoRaw = readExact(ch, pos, if (isV2) (numKeyBlocks * 32).toInt() else (numKeyBlocks * 8).toInt())
+                    val infoBytesLen = if (isV2) (numKeyBlocks * 32).toInt() else (numKeyBlocks * 8).toInt()
+                    val infoRaw = readExact(ch, pos, infoBytesLen)
                     if (infoRaw != null) {
                         pos += infoRaw.size
                         val ib = ByteBuffer.wrap(infoRaw).order(ByteOrder.BIG_ENDIAN)
@@ -392,23 +380,21 @@ class DictionaryEngine(private val context: Context) {
                     return emptyList()
                 }
 
-                // Record section header
-                if (pos + (if (isV2) 32 else 16) > fileSize) {
+                val recHdrSize = if (isV2) 32 else 16
+                if (pos + recHdrSize > fileSize) {
                     return rawKeys.map { (_, w) ->
                         DictEntryRef(w, title, "MDX", file.uri, 0L, 0, charset.name(), "<p><b>${escapeHtml(w)}</b></p>")
                     }
                 }
 
-                val recHdrRaw = readExact(ch, pos, if (isV2) 32 else 16) ?: return emptyList()
+                val recHdrRaw = readExact(ch, pos, recHdrSize) ?: return emptyList()
                 pos += recHdrRaw.size
                 val rh = ByteBuffer.wrap(recHdrRaw).order(ByteOrder.BIG_ENDIAN)
                 val recNumBlocks = if (isV2) rh.long.toInt() else rh.int
-                val recNumEntries = if (isV2) rh.long else rh.int.toLong()
                 val recIndexBytes = if (isV2) rh.long.toInt() else rh.int
-                val recBlocksTotal = if (isV2) rh.long else rh.int.toLong()
 
-                val recInfoRaw = readExact(ch, pos, recIndexBytes)
-                pos += recIndexBytes
+                val recInfoRaw = if (recIndexBytes > 0) readExact(ch, pos, recIndexBytes) else null
+                pos += recInfoRaw?.size ?: 0
 
                 val recPairs = mutableListOf<Pair<Long, Long>>()
                 if (recInfoRaw != null) {
@@ -551,7 +537,7 @@ class DictionaryEngine(private val context: Context) {
             while (p < idxBytes.size && idxBytes[p] != 0.toByte()) p++
             if (p >= idxBytes.size) break
             val word = String(idxBytes, startWord, p - startWord, StandardCharsets.UTF_8).trim()
-            p += 1 // skip null terminator
+            p += 1
             if (p + 8 > idxBytes.size) break
             val offset = ByteBuffer.wrap(idxBytes, p, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
             val size = ByteBuffer.wrap(idxBytes, p + 4, 4).order(ByteOrder.BIG_ENDIAN).int
@@ -619,22 +605,8 @@ class DictionaryEngine(private val context: Context) {
         val payload = rawBlock.copyOfRange(8, rawBlock.size)
         return when (compType) {
             0 -> payload
-            1 -> decompressLzo(payload, expectedDecompSize)
             2 -> inflateZlib(payload, expectedDecompSize)
-            else -> inflateZlib(payload, expectedDecompSize) ?: decompressLzo(payload, expectedDecompSize) ?: payload
-        }
-    }
-
-    private fun decompressLzo(src: ByteArray, expectedSize: Int): ByteArray? {
-        return try {
-            val decompressor: LzoDecompressor = LzoLibrary.getInstance().newDecompressor(LzoAlgorithm.LZO1X, null)
-            val outSize = if (expectedSize > 0) expectedSize else src.size * 4
-            val out = ByteArray(outSize)
-            val lenHolder = org.anarres.lzo.lzo_uintp(outSize)
-            decompressor.decompress(src, 0, src.size, out, 0, lenHolder)
-            out.copyOf(lenHolder.value)
-        } catch (_: Exception) {
-            null
+            else -> inflateZlib(payload, expectedDecompSize)
         }
     }
 
@@ -740,7 +712,7 @@ class DictionaryEngine(private val context: Context) {
         return bad > 1
     }
 
-    private fun readExact(ch: java.nio.channels.FileChannel, pos: Long, len: Int): ByteArray? {
+    private fun readExact(ch: FileChannel, pos: Long, len: Int): ByteArray? {
         if (len <= 0 || pos < 0 || pos + len > ch.size()) return null
         ch.position(pos)
         val buf = ByteBuffer.allocate(len)
