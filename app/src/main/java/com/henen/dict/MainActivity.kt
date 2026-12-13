@@ -556,8 +556,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             <head>
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 <style>
-                    body { background:$bg; color:$fg; font-family:sans-serif; padding:16px; line-height:1.6; }
-                    h3 { color:$accent; margin-top:0; }
+                    html, body { background:$bg !important; color:$fg !important; font-family:sans-serif; padding:16px; line-height:1.6; }
+                    h3 { color:$accent !important; margin-top:0; }
                     li { margin-bottom:8px; }
                 </style>
             </head>
@@ -727,19 +727,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     <head>
                         <meta name="viewport" content="width=device-width, initial-scale=1.0">
                         <style>
-                            body {
-                                background-color: $bg;
-                                color: $fg;
+                            html, body {
+                                background-color: $bg !important;
+                                color: $fg !important;
                                 font-size: ${fontSizeSp}px;
                                 line-height: ${lineHeightPct}%;
                                 font-family: sans-serif;
                                 padding: 14px;
                                 margin: 0;
                             }
+                            .body, .body * {
+                                color: $fg !important;
+                                background-color: transparent !important;
+                            }
                             .meta {
                                 display: inline-block;
-                                background-color: $badgeBg;
-                                color: $accent;
+                                background-color: $badgeBg !important;
+                                color: $accent !important;
                                 font-size: 0.82em;
                                 padding: 4px 10px;
                                 border-radius: 8px;
@@ -749,7 +753,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 font-size: 1.4em;
                                 font-weight: bold;
                                 margin-bottom: 12px;
-                                color: $accent;
+                                color: $accent !important;
                             }
                             img {
                                 max-width: 100%;
