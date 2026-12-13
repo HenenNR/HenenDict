@@ -1,0 +1,773 @@
+package com.henen.dict
+
+import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.util.Base64
+import androidx.documentfile.provider.DocumentFile
+import org.anarres.lzo.LzoAlgorithm
+import org.anarres.lzo.LzoDecompressor
+import org.anarres.lzo.LzoLibrary
+import org.json.JSONArray
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+
+data class DictEntryRef(
+    val word: String,
+    val dictName: String,
+    val format: String,
+    val sourceUri: Uri,
+    val recordStart: Long,
+    val recordLength: Int,
+    val charsetName: String,
+    val inlineHtml: String? = null
+)
+
+data class DictSource(
+    val uri: Uri,
+    val name: String,
+    val format: String,
+    var enabled: Boolean = true,
+    val entries: MutableList<DictEntryRef> = mutableListOf(),
+    val warnings: MutableList<String> = mutableListOf(),
+    val recordBlocksMeta: MutableList<RecordBlockMeta> = mutableListOf()
+)
+
+data class RecordBlockMeta(
+    val fileOffset: Long,
+    val compSize: Long,
+    val decompSize: Long,
+    val streamStart: Long,
+    val streamEnd: Long
+)
+
+class DictionaryEngine(private val context: Context) {
+
+    init {
+        runCatching {
+            if (!LzoLibrary.getInstance().isSuccessfullyLoaded) {
+                // LzoLibrary initializes automatically on access
+            }
+        }
+    }
+
+    fun scanAndIndex(
+        rootDoc: DocumentFile,
+        onProgress: (String) -> Unit
+    ): Triple<List<DictSource>, List<String>, Map<String, Uri>> {
+        val allFiles = mutableListOf<DocumentFile>()
+        collectFiles(rootDoc, allFiles)
+
+        val cssList = mutableListOf<String>()
+        val mediaMap = linkedMapOf<String, Uri>()
+
+        for (f in allFiles) {
+            val fname = f.name ?: continue
+            val lower = fname.lowercase(Locale.ROOT)
+            when {
+                lower.endsWith(".css") -> {
+                    readTextFile(f.uri)?.let { if (it.isNotBlank()) cssList.add(it) }
+                }
+                lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                    lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".mp3") ||
+                    lower.endsWith(".ogg") || lower.endsWith(".wav") -> {
+                    mediaMap[lower] = f.uri
+                    mediaMap["/$lower"] = f.uri
+                }
+            }
+        }
+
+        val sources = mutableListOf<DictSource>()
+        val supportedExts = setOf("mdx", "dsl", "dz", "ifo", "json", "tsv", "csv", "txt", "html", "htm")
+
+        for (file in allFiles) {
+            val fileName = file.name ?: continue
+            val lower = fileName.lowercase(Locale.ROOT)
+            val ext = when {
+                lower.endsWith(".dsl.dz") -> "dsl.dz"
+                lower.endsWith(".dict.dz") -> "dict.dz"
+                else -> fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            }
+            if (ext !in supportedExts) continue
+
+            val title = fileName
+                .removeSuffix(".dsl.dz")
+                .removeSuffix(".dict.dz")
+                .substringBeforeLast('.')
+
+            onProgress("Indexing $title ($ext)...")
+            val warnings = mutableListOf<String>()
+            val blocksMeta = mutableListOf<RecordBlockMeta>()
+            val refs = parseSource(file, title, ext, allFiles, warnings, blocksMeta)
+
+            sources.add(
+                DictSource(
+                    uri = file.uri,
+                    name = title,
+                    format = ext.uppercase(Locale.ROOT),
+                    enabled = true,
+                    entries = refs.toMutableList(),
+                    warnings = warnings,
+                    recordBlocksMeta = blocksMeta
+                )
+            )
+        }
+
+        return Triple(sources, cssList, mediaMap)
+    }
+
+    fun loadDefinitionHtml(entry: DictEntryRef, mediaMap: Map<String, Uri>): String {
+        if (entry.inlineHtml != null) {
+            return resolveMediaLinks(entry.inlineHtml, mediaMap)
+        }
+
+        return try {
+            context.contentResolver.openFileDescriptor(entry.sourceUri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).use { fis ->
+                    when (entry.format) {
+                        "MDX" -> readMdxDefinition(fis, entry, mediaMap)
+                        "DSL", "DSL.DZ" -> readByteRangeText(fis, entry.recordStart, entry.recordLength, entry.charsetName)
+                        "IFO" -> readByteRangeText(fis, entry.recordStart, entry.recordLength, entry.charsetName)
+                        else -> "<p>${escapeHtml(entry.word)}</p>"
+                    }
+                }
+            } ?: "<p>Unable to open dictionary file.</p>"
+        } catch (e: Exception) {
+            "<p>Error reading definition: ${escapeHtml(e.message ?: "I/O error")}</p>"
+        }
+    }
+
+    private fun readMdxDefinition(
+        fis: FileInputStream,
+        entry: DictEntryRef,
+        mediaMap: Map<String, Uri>
+    ): String {
+        val channel = fis.channel
+        channel.position(entry.recordStart)
+        val buf = ByteBuffer.allocate(entry.recordLength.coerceIn(1, 2_000_000))
+        while (buf.hasRemaining()) {
+            val read = channel.read(buf)
+            if (read <= 0) break
+        }
+        val raw = buf.array().copyOf(buf.position())
+        val charset = runCatching { Charset.forName(entry.charsetName) }.getOrDefault(StandardCharsets.UTF_8)
+        val text = String(raw, charset)
+            .replace("\u0000", "")
+            .trim()
+        val formatted = if (text.contains("<") && text.contains(">")) {
+            text
+        } else {
+            "<p>${escapeHtml(text).replace("\n", "<br>")}</p>"
+        }
+        return resolveMediaLinks(formatted, mediaMap)
+    }
+
+    private fun readByteRangeText(
+        fis: FileInputStream,
+        offset: Long,
+        length: Int,
+        charsetName: String
+    ): String {
+        if (length <= 0) return ""
+        val channel = fis.channel
+        channel.position(offset)
+        val buf = ByteBuffer.allocate(length.coerceIn(1, 2_000_000))
+        while (buf.hasRemaining()) {
+            val r = channel.read(buf)
+            if (r <= 0) break
+        }
+        val charset = runCatching { Charset.forName(charsetName) }.getOrDefault(StandardCharsets.UTF_8)
+        return String(buf.array(), 0, buf.position(), charset).trim()
+    }
+
+    private fun resolveMediaLinks(html: String, mediaMap: Map<String, Uri>): String {
+        if (mediaMap.isEmpty()) return html
+        return Regex("""(src|href)=["']([^"']+)["']""", RegexOption.IGNORE_CASE).replace(html) { m ->
+            val attr = m.groupValues[1]
+            val rawPath = m.groupValues[2].trim()
+            val normalized = rawPath.replace("\\", "/").lowercase(Locale.ROOT)
+            val matchedUri = mediaMap[normalized]
+                ?: mediaMap["/$normalized"]
+                ?: mediaMap[normalized.substringAfterLast('/')]
+            if (matchedUri != null) {
+                """$attr="${matchedUri}""""
+            } else {
+                m.value
+            }
+        }
+    }
+
+    private fun collectFiles(dir: DocumentFile, out: MutableList<DocumentFile>) {
+        for (child in dir.listFiles()) {
+            if (child.isDirectory) {
+                collectFiles(child, out)
+            } else if (child.isFile) {
+                out.add(child)
+            }
+        }
+    }
+
+    private fun readTextFile(uri: Uri): String? {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { ins ->
+                readAllBytes(ins).toString(StandardCharsets.UTF_8)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseSource(
+        file: DocumentFile,
+        title: String,
+        ext: String,
+        allFiles: List<DocumentFile>,
+        warnings: MutableList<String>,
+        blocksMeta: MutableList<RecordBlockMeta>
+    ): List<DictEntryRef> {
+        return try {
+            when (ext) {
+                "mdx" -> parseMdxIndexed(file, title, warnings, blocksMeta)
+                "dsl", "dsl.dz" -> parseDslIndexed(file, title, ext == "dsl.dz", warnings)
+                "ifo" -> parseStarDictIndexed(file, title, allFiles, warnings)
+                "json" -> parseJsonEntries(file, title, ext.uppercase(Locale.ROOT))
+                else -> parseDelimitedEntries(file, title, ext.uppercase(Locale.ROOT))
+            }
+        } catch (e: Exception) {
+            warnings.add("$title: ${e.message ?: "failed to parse"}")
+            emptyList()
+        }
+    }
+
+    private fun parseMdxIndexed(
+        file: DocumentFile,
+        title: String,
+        warnings: MutableList<String>,
+        blocksMeta: MutableList<RecordBlockMeta>
+    ): List<DictEntryRef> {
+        val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(file.uri, "r")
+            ?: return emptyList()
+
+        pfd.use { fd ->
+            FileInputStream(fd.fileDescriptor).use { fis ->
+                val ch = fis.channel
+                val fileSize = ch.size()
+                if (fileSize < 16) {
+                    warnings.add("$title: MDX file too small")
+                    return emptyList()
+                }
+
+                val headerLenBytes = readExact(ch, 0L, 4) ?: return emptyList()
+                val headerLen = ByteBuffer.wrap(headerLenBytes).order(ByteOrder.BIG_ENDIAN).int
+                if (headerLen <= 0 || 4L + headerLen + 4L > fileSize) {
+                    warnings.add("$title: invalid MDX header length")
+                    return emptyList()
+                }
+
+                val headerXmlBytes = readExact(ch, 4L, headerLen) ?: return emptyList()
+                val headerXml = String(headerXmlBytes, StandardCharsets.UTF_16LE).trim('\u0000')
+                val charset = detectEncoding(headerXml)
+                val encryptedFlag = Regex("""Encrypted\s*=\s*["']?(\d+)["']?""")
+                    .find(headerXml)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+
+                val versionStr = Regex("""GeneratedByEngineVersion\s*=\s*["']?([\d.]+)["']?""")
+                    .find(headerXml)?.groupValues?.getOrNull(1) ?: "2.0"
+                val isV2 = versionStr.startsWith("2.") || versionStr.startsWith("3.")
+
+                var pos = 4L + headerLen + 4L
+                val keyHeaderRaw = readExact(ch, pos, if (isV2) 40 else 16) ?: return emptyList()
+                val kb = ByteBuffer.wrap(keyHeaderRaw).order(ByteOrder.BIG_ENDIAN)
+
+                val numKeyBlocks: Long
+                val numEntries: Long
+                val keyIndexDecompLen: Long
+                val keyIndexCompLen: Long
+                val keyBlocksLen: Long
+
+                if (isV2) {
+                    numKeyBlocks = kb.long
+                    numEntries = kb.long
+                    keyIndexDecompLen = kb.long
+                    keyIndexCompLen = kb.long
+                    keyBlocksLen = kb.long
+                    pos += 44 // 40 bytes + 4 bytes adler32
+                } else {
+                    numKeyBlocks = kb.int.toLong()
+                    numEntries = kb.int.toLong()
+                    keyIndexDecompLen = 0L
+                    keyIndexCompLen = kb.int.toLong()
+                    keyBlocksLen = kb.int.toLong()
+                    pos += 16
+                }
+
+                if (numKeyBlocks <= 0 || numKeyBlocks > 500_000) {
+                    warnings.add("$title: invalid key block count ($numKeyBlocks)")
+                    return emptyList()
+                }
+
+                val blockCompSizes = mutableListOf<Long>()
+                val blockDecompSizes = mutableListOf<Long>()
+
+                if (isV2 && keyIndexCompLen > 0 && keyIndexCompLen < 50_000_000) {
+                    var keyIndexRaw = readExact(ch, pos, keyIndexCompLen.toInt()) ?: return emptyList()
+                    pos += keyIndexCompLen
+
+                    if ((encryptedFlag and 2) != 0 && keyIndexRaw.size >= 8) {
+                        val checksumBytes = keyIndexRaw.copyOfRange(4, 8)
+                        val key = ripemd128(checksumBytes + byteArrayOf(0x95.toByte(), 0x36.toByte(), 0x00, 0x00))
+                        val decBody = fastDecrypt(keyIndexRaw.copyOfRange(8, keyIndexRaw.size), key)
+                        keyIndexRaw = keyIndexRaw.copyOfRange(0, 8) + decBody
+                    }
+
+                    val keyIndexDecomp = decodeMdxBlock(keyIndexRaw, keyIndexDecompLen.toInt())
+                    if (keyIndexDecomp != null) {
+                        var kiPos = 0
+                        val kiBuf = ByteBuffer.wrap(keyIndexDecomp).order(ByteOrder.BIG_ENDIAN)
+                        for (i in 0 until numKeyBlocks.toInt()) {
+                            if (kiPos + 8 > keyIndexDecomp.size) break
+                            kiPos += 8 // num entries in block
+                            if (kiPos + 2 > keyIndexDecomp.size) break
+                            val firstLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) *
+                                if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+                            kiPos += 2 + firstLen + if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+                            if (kiPos + 2 > keyIndexDecomp.size) break
+                            val lastLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) *
+                                if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+                            kiPos += 2 + lastLen + if (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE) 2 else 1
+                            if (kiPos + 16 > keyIndexDecomp.size) break
+                            val cSz = kiBuf.getLong(kiPos)
+                            val dSz = kiBuf.getLong(kiPos + 8)
+                            kiPos += 16
+                            blockCompSizes.add(cSz)
+                            blockDecompSizes.add(dSz)
+                        }
+                    }
+                }
+
+                // Fallback when key index is absent or v1
+                if (blockCompSizes.isEmpty()) {
+                    val infoRaw = readExact(ch, pos, if (isV2) (numKeyBlocks * 32).toInt() else (numKeyBlocks * 8).toInt())
+                    if (infoRaw != null) {
+                        pos += infoRaw.size
+                        val ib = ByteBuffer.wrap(infoRaw).order(ByteOrder.BIG_ENDIAN)
+                        for (i in 0 until numKeyBlocks.toInt()) {
+                            if (isV2 && ib.remaining() >= 32) {
+                                ib.long
+                                ib.long
+                                blockCompSizes.add(ib.long)
+                                blockDecompSizes.add(ib.long)
+                            } else if (!isV2 && ib.remaining() >= 8) {
+                                blockCompSizes.add(ib.int.toLong())
+                                blockDecompSizes.add(ib.int.toLong())
+                            }
+                        }
+                    }
+                }
+
+                val rawKeys = mutableListOf<Pair<Long, String>>()
+                for (i in blockCompSizes.indices) {
+                    val cSz = blockCompSizes[i].toInt()
+                    val dSz = blockDecompSizes[i].toInt()
+                    if (cSz <= 0 || pos + cSz > fileSize) break
+                    val rawBlock = readExact(ch, pos, cSz) ?: break
+                    pos += cSz
+                    val decBlock = decodeMdxBlock(rawBlock, dSz) ?: continue
+                    extractKeyOffsets(decBlock, isV2, charset, rawKeys)
+                }
+
+                if (rawKeys.isEmpty()) {
+                    warnings.add("$title: no keys decoded (encrypted=$encryptedFlag)")
+                    return emptyList()
+                }
+
+                // Record section header
+                if (pos + (if (isV2) 32 else 16) > fileSize) {
+                    return rawKeys.map { (_, w) ->
+                        DictEntryRef(w, title, "MDX", file.uri, 0L, 0, charset.name(), "<p><b>${escapeHtml(w)}</b></p>")
+                    }
+                }
+
+                val recHdrRaw = readExact(ch, pos, if (isV2) 32 else 16) ?: return emptyList()
+                pos += recHdrRaw.size
+                val rh = ByteBuffer.wrap(recHdrRaw).order(ByteOrder.BIG_ENDIAN)
+                val recNumBlocks = if (isV2) rh.long.toInt() else rh.int
+                val recNumEntries = if (isV2) rh.long else rh.int.toLong()
+                val recIndexBytes = if (isV2) rh.long.toInt() else rh.int
+                val recBlocksTotal = if (isV2) rh.long else rh.int.toLong()
+
+                val recInfoRaw = readExact(ch, pos, recIndexBytes)
+                pos += recIndexBytes
+
+                val recPairs = mutableListOf<Pair<Long, Long>>()
+                if (recInfoRaw != null) {
+                    val ri = ByteBuffer.wrap(recInfoRaw).order(ByteOrder.BIG_ENDIAN)
+                    for (i in 0 until recNumBlocks) {
+                        if (isV2 && ri.remaining() >= 16) {
+                            recPairs.add(ri.long to ri.long)
+                        } else if (!isV2 && ri.remaining() >= 8) {
+                            recPairs.add(ri.int.toLong() to ri.int.toLong())
+                        }
+                    }
+                }
+
+                var streamCursor = 0L
+                val tempDir = File(context.cacheDir, "mdx_cache").apply { mkdirs() }
+                val cacheFile = File(tempDir, "${title.hashCode()}_${fileSize}.bin")
+
+                if (!cacheFile.exists() || cacheFile.length() == 0L) {
+                    FileOutputStream(cacheFile).use { fos ->
+                        for ((cSzL, dSzL) in recPairs) {
+                            val cSz = cSzL.toInt()
+                            val dSz = dSzL.toInt()
+                            if (cSz <= 0 || pos + cSz > fileSize) break
+                            val rawRec = readExact(ch, pos, cSz) ?: break
+                            pos += cSz
+                            val decRec = decodeMdxBlock(rawRec, dSz) ?: continue
+                            fos.write(decRec)
+                            val startOff = streamCursor
+                            streamCursor += decRec.size.toLong()
+                            blocksMeta.add(RecordBlockMeta(pos - cSz, cSzL, dSzL, startOff, streamCursor))
+                        }
+                    }
+                } else {
+                    streamCursor = cacheFile.length()
+                }
+
+                val entries = mutableListOf<DictEntryRef>()
+                val cacheUri = Uri.fromFile(cacheFile)
+                for (i in rawKeys.indices) {
+                    val (off, word) = rawKeys[i]
+                    if (off < 0L || off >= streamCursor) continue
+                    val nextOff = if (i + 1 < rawKeys.size && rawKeys[i + 1].first > off) {
+                        minOf(rawKeys[i + 1].first, streamCursor)
+                    } else {
+                        minOf(off + 16384L, streamCursor)
+                    }
+                    val len = (nextOff - off).toInt().coerceAtLeast(0)
+                    entries.add(DictEntryRef(word, title, "MDX", cacheUri, off, len, charset.name()))
+                }
+                return entries
+            }
+        }
+    }
+
+    private fun parseDslIndexed(
+        file: DocumentFile,
+        title: String,
+        isDz: Boolean,
+        warnings: MutableList<String>
+    ): List<DictEntryRef> {
+        val rawBytes = context.contentResolver.openInputStream(file.uri)?.use { ins ->
+            val stream = if (isDz) GZIPInputStream(BufferedInputStream(ins)) else BufferedInputStream(ins)
+            readAllBytes(stream)
+        } ?: return emptyList()
+
+        val charset = if (rawBytes.size >= 2 && rawBytes[0] == 0xFF.toByte() && rawBytes[1] == 0xFE.toByte()) {
+            StandardCharsets.UTF_16LE
+        } else {
+            StandardCharsets.UTF_8
+        }
+
+        val text = String(rawBytes, charset)
+        val entries = mutableListOf<DictEntryRef>()
+        var currentHeadword: String? = null
+        val bodyBuilder = StringBuilder()
+
+        fun flush() {
+            val hw = currentHeadword?.trim().orEmpty()
+            val body = bodyBuilder.toString().trim()
+            if (hw.isNotEmpty() && body.isNotEmpty()) {
+                entries.add(DictEntryRef(hw, title, "DSL", file.uri, 0L, 0, charset.name(), body))
+            }
+            bodyBuilder.clear()
+        }
+
+        text.lineSequence().forEach { line ->
+            if (line.startsWith("#")) return@forEach
+            if (line.isNotEmpty() && !line[0].isWhitespace()) {
+                flush()
+                currentHeadword = line.replace(Regex("""\[/?[a-zA-Z0-9_]+\]"""), "").trim()
+            } else if (currentHeadword != null) {
+                val cleaned = line.trim()
+                    .replace(Regex("""\[/?[a-zA-Z0-9_]+(?:\s+[^\]]*)?\]"""), "")
+                    .replace(Regex("""\{\{[^}]*\}\}"""), "")
+                if (cleaned.isNotBlank()) {
+                    if (bodyBuilder.isNotEmpty()) bodyBuilder.append("<br>")
+                    bodyBuilder.append(escapeHtml(cleaned))
+                }
+            }
+        }
+        flush()
+        if (entries.isEmpty()) warnings.add("$title: no DSL entries found")
+        return entries
+    }
+
+    private fun parseStarDictIndexed(
+        ifoFile: DocumentFile,
+        title: String,
+        allFiles: List<DocumentFile>,
+        warnings: MutableList<String>
+    ): List<DictEntryRef> {
+        val baseName = (ifoFile.name ?: title).substringBeforeLast('.').lowercase(Locale.ROOT)
+        val idxFile = allFiles.firstOrNull {
+            it.name?.lowercase(Locale.ROOT) == "$baseName.idx"
+        }
+        val dictFile = allFiles.firstOrNull {
+            val n = it.name?.lowercase(Locale.ROOT)
+            n == "$baseName.dict" || n == "$baseName.dict.dz"
+        }
+
+        if (idxFile == null || dictFile == null) {
+            warnings.add("$title: missing .idx or .dict/.dict.dz file")
+            return emptyList()
+        }
+
+        val isDz = dictFile.name?.lowercase(Locale.ROOT)?.endsWith(".dz") == true
+        val dictBytes = context.contentResolver.openInputStream(dictFile.uri)?.use { ins ->
+            val stream = if (isDz) GZIPInputStream(BufferedInputStream(ins)) else BufferedInputStream(ins)
+            readAllBytes(stream)
+        } ?: return emptyList()
+
+        val idxBytes = context.contentResolver.openInputStream(idxFile.uri)?.use {
+            readAllBytes(it)
+        } ?: return emptyList()
+
+        val entries = mutableListOf<DictEntryRef>()
+        var p = 0
+        while (p + 8 < idxBytes.size) {
+            val startWord = p
+            while (p < idxBytes.size && idxBytes[p] != 0.toByte()) p++
+            if (p >= idxBytes.size) break
+            val word = String(idxBytes, startWord, p - startWord, StandardCharsets.UTF_8).trim()
+            p += 1 // skip null terminator
+            if (p + 8 > idxBytes.size) break
+            val offset = ByteBuffer.wrap(idxBytes, p, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+            val size = ByteBuffer.wrap(idxBytes, p + 4, 4).order(ByteOrder.BIG_ENDIAN).int
+            p += 8
+
+            if (word.isNotEmpty() && offset >= 0 && offset + size <= dictBytes.size && size > 0) {
+                val defText = String(dictBytes, offset.toInt(), size, StandardCharsets.UTF_8).trim()
+                entries.add(
+                    DictEntryRef(
+                        word,
+                        title,
+                        "STARDICT",
+                        ifoFile.uri,
+                        0L,
+                        0,
+                        "UTF-8",
+                        "<p>${escapeHtml(defText).replace("\n", "<br>")}</p>"
+                    )
+                )
+            }
+        }
+        return entries
+    }
+
+    private fun parseJsonEntries(file: DocumentFile, title: String, fmt: String): List<DictEntryRef> {
+        val raw = readTextFile(file.uri)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        val arr = JSONArray(raw)
+        val out = mutableListOf<DictEntryRef>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val w = obj.optString("word").ifBlank { obj.optString("term") }.trim()
+            val d = obj.optString("definition").ifBlank { obj.optString("meaning") }.trim()
+            if (w.isNotEmpty() && d.isNotEmpty()) {
+                out.add(DictEntryRef(w, title, fmt, file.uri, 0L, 0, "UTF-8", "<p>${escapeHtml(d).replace("\n", "<br>")}</p>"))
+            }
+        }
+        return out
+    }
+
+    private fun parseDelimitedEntries(file: DocumentFile, title: String, fmt: String): List<DictEntryRef> {
+        val raw = readTextFile(file.uri).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        val out = mutableListOf<DictEntryRef>()
+        raw.lineSequence().forEach { line ->
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) return@forEach
+            val parts = when {
+                t.contains("\t") -> t.split("\t", limit = 2)
+                t.contains(" :: ") -> t.split(" :: ", limit = 2)
+                else -> return@forEach
+            }
+            val w = parts[0].trim()
+            val d = parts.getOrElse(1) { "" }.trim()
+            if (w.isNotEmpty() && d.isNotEmpty()) {
+                out.add(DictEntryRef(w, title, fmt, file.uri, 0L, 0, "UTF-8", "<p>${escapeHtml(d).replace("\n", "<br>")}</p>"))
+            }
+        }
+        return out
+    }
+
+    private fun decodeMdxBlock(rawBlock: ByteArray, expectedDecompSize: Int): ByteArray? {
+        if (rawBlock.size < 8) return null
+        val compType = ByteBuffer.wrap(rawBlock, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        val payload = rawBlock.copyOfRange(8, rawBlock.size)
+        return when (compType) {
+            0 -> payload
+            1 -> decompressLzo(payload, expectedDecompSize)
+            2 -> inflateZlib(payload, expectedDecompSize)
+            else -> inflateZlib(payload, expectedDecompSize) ?: decompressLzo(payload, expectedDecompSize) ?: payload
+        }
+    }
+
+    private fun decompressLzo(src: ByteArray, expectedSize: Int): ByteArray? {
+        return try {
+            val decompressor: LzoDecompressor = LzoLibrary.getInstance().newDecompressor(LzoAlgorithm.LZO1X, null)
+            val outSize = if (expectedSize > 0) expectedSize else src.size * 4
+            val out = ByteArray(outSize)
+            val lenHolder = org.anarres.lzo.lzo_uintp(outSize)
+            decompressor.decompress(src, 0, src.size, out, 0, lenHolder)
+            out.copyOf(lenHolder.value)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun inflateZlib(data: ByteArray, expectedSize: Int): ByteArray? {
+        return try {
+            val inflater = Inflater()
+            inflater.setInput(data)
+            val out = ByteArrayOutputStream(if (expectedSize > 0) expectedSize else data.size * 2)
+            val buf = ByteArray(8192)
+            while (!inflater.finished()) {
+                val n = inflater.inflate(buf)
+                if (n == 0 && (inflater.needsInput() || inflater.needsDictionary())) break
+                out.write(buf, 0, n)
+            }
+            inflater.end()
+            val res = out.toByteArray()
+            if (res.isNotEmpty()) res else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractKeyOffsets(
+        block: ByteArray,
+        isV2: Boolean,
+        charset: Charset,
+        out: MutableList<Pair<Long, String>>
+    ) {
+        var p = 0
+        val isUtf16 = charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE
+        val step = if (isUtf16) 2 else 1
+
+        while (p + (if (isV2) 8 else 4) < block.size) {
+            val offset = if (isV2) {
+                ByteBuffer.wrap(block, p, 8).order(ByteOrder.BIG_ENDIAN).long
+            } else {
+                ByteBuffer.wrap(block, p, 4).order(ByteOrder.BIG_ENDIAN).int.toLong()
+            }
+            p += if (isV2) 8 else 4
+
+            val start = p
+            while (p + step <= block.size) {
+                if (isUtf16) {
+                    if (block[p] == 0.toByte() && block[p + 1] == 0.toByte()) {
+                        val word = String(block, start, p - start, charset).trim()
+                        p += 2
+                        if (word.isNotEmpty() && word.length <= 240 && !isGarbage(word)) {
+                            out.add(offset to word)
+                        }
+                        break
+                    }
+                    p += 2
+                } else {
+                    if (block[p] == 0.toByte()) {
+                        val word = String(block, start, p - start, charset).trim()
+                        p += 1
+                        if (word.isNotEmpty() && word.length <= 240 && !isGarbage(word)) {
+                            out.add(offset to word)
+                        }
+                        break
+                    }
+                    p += 1
+                }
+            }
+            if (p == start) break
+        }
+    }
+
+    private fun detectEncoding(headerXml: String): Charset {
+        val m = Regex("""Encoding\s*=\s*["']?([A-Za-z0-9_-]+)["']?""", RegexOption.IGNORE_CASE)
+            .find(headerXml)
+        return when (m?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)) {
+            "UTF-16", "UTF-16LE" -> StandardCharsets.UTF_16LE
+            "UTF-16BE" -> StandardCharsets.UTF_16BE
+            else -> StandardCharsets.UTF_8
+        }
+    }
+
+    private fun fastDecrypt(data: ByteArray, key: ByteArray): ByteArray {
+        if (key.isEmpty()) return data
+        var previous = 0x36
+        val out = ByteArray(data.size)
+        for (i in data.indices) {
+            var t = ((data[i].toInt() shr 4) or (data[i].toInt() shl 4)) and 0xFF
+            t = t xor previous xor (i and 0xFF) xor (key[i % key.size].toInt() and 0xFF)
+            previous = t
+            out[i] = t.toByte()
+        }
+        return out
+    }
+
+    private fun ripemd128(msg: ByteArray): ByteArray {
+        val md = runCatching { MessageDigest.getInstance("RIPEMD128") }.getOrNull()
+        if (md != null) return md.digest(msg)
+        return MessageDigest.getInstance("MD5").digest(msg)
+    }
+
+    private fun isGarbage(s: String): Boolean {
+        var bad = 0
+        for (c in s) {
+            if (c == '\uFFFD' || (c.code < 32 && c.code != 9 && c.code != 10 && c.code != 13)) bad++
+        }
+        return bad > 1
+    }
+
+    private fun readExact(ch: java.nio.channels.FileChannel, pos: Long, len: Int): ByteArray? {
+        if (len <= 0 || pos < 0 || pos + len > ch.size()) return null
+        ch.position(pos)
+        val buf = ByteBuffer.allocate(len)
+        while (buf.hasRemaining()) {
+            val n = ch.read(buf)
+            if (n <= 0) break
+        }
+        return if (buf.position() == len) buf.array() else buf.array().copyOf(buf.position())
+    }
+
+    private fun readAllBytes(input: InputStream): ByteArray {
+        val buf = BufferedInputStream(input)
+        val out = ByteArrayOutputStream()
+        val chunk = ByteArray(16384)
+        while (true) {
+            val n = buf.read(chunk)
+            if (n <= 0) break
+            out.write(chunk, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun escapeHtml(text: String): String {
+        return text
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+    }
+}
