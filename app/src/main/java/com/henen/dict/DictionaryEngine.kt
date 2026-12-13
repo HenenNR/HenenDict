@@ -16,7 +16,6 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.Inflater
@@ -144,6 +143,9 @@ class DictionaryEngine(private val context: Context) {
         entry: DictEntryRef,
         mediaMap: Map<String, Uri>
     ): String {
+        if (entry.recordLength <= 0) {
+            return "<p><b>${escapeHtml(entry.word)}</b><br>No definition body found.</p>"
+        }
         val channel = fis.channel
         channel.position(entry.recordStart)
         val buf = ByteBuffer.allocate(entry.recordLength.coerceIn(1, 2_000_000))
@@ -248,7 +250,10 @@ class DictionaryEngine(private val context: Context) {
         blocksMeta: MutableList<RecordBlockMeta>
     ): List<DictEntryRef> {
         val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(file.uri, "r")
-            ?: return emptyList()
+            ?: run {
+                warnings.add("$title: cannot open file")
+                return emptyList()
+            }
 
         pfd.use { fd ->
             FileInputStream(fd.fileDescriptor).use { fis ->
@@ -286,17 +291,17 @@ class DictionaryEngine(private val context: Context) {
 
                 if (isV2) {
                     numKeyBlocks = kb.long
-                    kb.long // numEntries
+                    kb.long
                     keyIndexDecompLen = kb.long
                     keyIndexCompLen = kb.long
-                    kb.long // keyBlocksLen
+                    kb.long
                     pos += 44
                 } else {
                     numKeyBlocks = kb.int.toLong()
-                    kb.int // numEntries
+                    kb.int
                     keyIndexDecompLen = 0L
                     keyIndexCompLen = kb.int.toLong()
-                    kb.int // keyBlocksLen
+                    kb.int
                     pos += 16
                 }
 
@@ -311,35 +316,36 @@ class DictionaryEngine(private val context: Context) {
                 val unit = if (isUtf16) 2 else 1
 
                 if (isV2 && keyIndexCompLen > 0 && keyIndexCompLen < 50_000_000) {
-                    var keyIndexRaw = readExact(ch, pos, keyIndexCompLen.toInt()) ?: return emptyList()
-                    pos += keyIndexCompLen
+                    var keyIndexRaw = readExact(ch, pos, keyIndexCompLen.toInt())
+                    if (keyIndexRaw != null) {
+                        pos += keyIndexCompLen
+                        if ((encryptedFlag and 2) != 0 && keyIndexRaw.size >= 8) {
+                            val checksumBytes = keyIndexRaw.copyOfRange(4, 8)
+                            val key = ripemd128(checksumBytes + byteArrayOf(0x95.toByte(), 0x36.toByte(), 0x00, 0x00))
+                            val decBody = fastDecrypt(keyIndexRaw.copyOfRange(8, keyIndexRaw.size), key)
+                            keyIndexRaw = keyIndexRaw.copyOfRange(0, 8) + decBody
+                        }
 
-                    if ((encryptedFlag and 2) != 0 && keyIndexRaw.size >= 8) {
-                        val checksumBytes = keyIndexRaw.copyOfRange(4, 8)
-                        val key = ripemd128(checksumBytes + byteArrayOf(0x95.toByte(), 0x36.toByte(), 0x00, 0x00))
-                        val decBody = fastDecrypt(keyIndexRaw.copyOfRange(8, keyIndexRaw.size), key)
-                        keyIndexRaw = keyIndexRaw.copyOfRange(0, 8) + decBody
-                    }
-
-                    val keyIndexDecomp = decodeMdxBlock(keyIndexRaw, keyIndexDecompLen.toInt())
-                    if (keyIndexDecomp != null) {
-                        var kiPos = 0
-                        val kiBuf = ByteBuffer.wrap(keyIndexDecomp).order(ByteOrder.BIG_ENDIAN)
-                        for (i in 0 until numKeyBlocks.toInt()) {
-                            if (kiPos + 8 > keyIndexDecomp.size) break
-                            kiPos += 8
-                            if (kiPos + 2 > keyIndexDecomp.size) break
-                            val firstLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
-                            kiPos += 2 + firstLen + unit
-                            if (kiPos + 2 > keyIndexDecomp.size) break
-                            val lastLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
-                            kiPos += 2 + lastLen + unit
-                            if (kiPos + 16 > keyIndexDecomp.size) break
-                            val cSz = kiBuf.getLong(kiPos)
-                            val dSz = kiBuf.getLong(kiPos + 8)
-                            kiPos += 16
-                            blockCompSizes.add(cSz)
-                            blockDecompSizes.add(dSz)
+                        val keyIndexDecomp = decodeMdxBlock(keyIndexRaw, keyIndexDecompLen.toInt())
+                        if (keyIndexDecomp != null) {
+                            var kiPos = 0
+                            val kiBuf = ByteBuffer.wrap(keyIndexDecomp).order(ByteOrder.BIG_ENDIAN)
+                            for (i in 0 until numKeyBlocks.toInt()) {
+                                if (kiPos + 8 > keyIndexDecomp.size) break
+                                kiPos += 8
+                                if (kiPos + 2 > keyIndexDecomp.size) break
+                                val firstLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
+                                kiPos += 2 + firstLen + unit
+                                if (kiPos + 2 > keyIndexDecomp.size) break
+                                val lastLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
+                                kiPos += 2 + lastLen + unit
+                                if (kiPos + 16 > keyIndexDecomp.size) break
+                                val cSz = kiBuf.getLong(kiPos)
+                                val dSz = kiBuf.getLong(kiPos + 8)
+                                kiPos += 16
+                                blockCompSizes.add(cSz)
+                                blockDecompSizes.add(dSz)
+                            }
                         }
                     }
                 }
@@ -368,26 +374,29 @@ class DictionaryEngine(private val context: Context) {
                 for (i in blockCompSizes.indices) {
                     val cSz = blockCompSizes[i].toInt()
                     val dSz = blockDecompSizes[i].toInt()
-                    if (cSz <= 0 || pos + cSz > fileSize) break
-                    val rawBlock = readExact(ch, pos, cSz) ?: break
+                    if (cSz <= 0 || pos + cSz > fileSize) continue
+                    val rawBlock = readExact(ch, pos, cSz)
                     pos += cSz
+                    if (rawBlock == null) continue
                     val decBlock = decodeMdxBlock(rawBlock, dSz) ?: continue
                     extractKeyOffsets(decBlock, isV2, charset, rawKeys)
                 }
 
                 if (rawKeys.isEmpty()) {
-                    warnings.add("$title: no keys decoded (encrypted=$encryptedFlag)")
+                    warnings.add("$title: failed to extract keys (enc=$encryptedFlag, ver=$versionStr)")
                     return emptyList()
                 }
 
                 val recHdrSize = if (isV2) 32 else 16
                 if (pos + recHdrSize > fileSize) {
                     return rawKeys.map { (_, w) ->
-                        DictEntryRef(w, title, "MDX", file.uri, 0L, 0, charset.name(), "<p><b>${escapeHtml(w)}</b></p>")
+                        DictEntryRef(w, title, "MDX", file.uri, 0L, 0, charset.name(), null)
                     }
                 }
 
-                val recHdrRaw = readExact(ch, pos, recHdrSize) ?: return emptyList()
+                val recHdrRaw = readExact(ch, pos, recHdrSize) ?: return rawKeys.map { (_, w) ->
+                    DictEntryRef(w, title, "MDX", file.uri, 0L, 0, charset.name(), null)
+                }
                 pos += recHdrRaw.size
                 val rh = ByteBuffer.wrap(recHdrRaw).order(ByteOrder.BIG_ENDIAN)
                 val recNumBlocks = if (isV2) rh.long.toInt() else rh.int
@@ -410,16 +419,17 @@ class DictionaryEngine(private val context: Context) {
 
                 var streamCursor = 0L
                 val tempDir = File(context.cacheDir, "mdx_cache").apply { mkdirs() }
-                val cacheFile = File(tempDir, "${title.hashCode()}_${fileSize}.bin")
+                val cacheFile = File(tempDir, "${title.hashCode()}_${fileSize}_v2.bin")
 
                 if (!cacheFile.exists() || cacheFile.length() == 0L) {
                     FileOutputStream(cacheFile).use { fos ->
                         for ((cSzL, dSzL) in recPairs) {
                             val cSz = cSzL.toInt()
                             val dSz = dSzL.toInt()
-                            if (cSz <= 0 || pos + cSz > fileSize) break
-                            val rawRec = readExact(ch, pos, cSz) ?: break
+                            if (cSz <= 0 || pos + cSz > fileSize) continue
+                            val rawRec = readExact(ch, pos, cSz)
                             pos += cSz
+                            if (rawRec == null) continue
                             val decRec = decodeMdxBlock(rawRec, dSz) ?: continue
                             fos.write(decRec)
                             val startOff = streamCursor
@@ -435,7 +445,10 @@ class DictionaryEngine(private val context: Context) {
                 val cacheUri = Uri.fromFile(cacheFile)
                 for (i in rawKeys.indices) {
                     val (off, word) = rawKeys[i]
-                    if (off < 0L || off >= streamCursor) continue
+                    if (streamCursor <= 0L || off < 0L || off >= streamCursor) {
+                        entries.add(DictEntryRef(word, title, "MDX", file.uri, 0L, 0, charset.name(), null))
+                        continue
+                    }
                     val nextOff = if (i + 1 < rawKeys.size && rawKeys[i + 1].first > off) {
                         minOf(rawKeys[i + 1].first, streamCursor)
                     } else {
@@ -605,8 +618,9 @@ class DictionaryEngine(private val context: Context) {
         val payload = rawBlock.copyOfRange(8, rawBlock.size)
         return when (compType) {
             0 -> payload
+            1 -> decompressLzo1x(payload, expectedDecompSize)
             2 -> inflateZlib(payload, expectedDecompSize)
-            else -> inflateZlib(payload, expectedDecompSize)
+            else -> inflateZlib(payload, expectedDecompSize) ?: decompressLzo1x(payload, expectedDecompSize)
         }
     }
 
@@ -624,6 +638,124 @@ class DictionaryEngine(private val context: Context) {
             inflater.end()
             val res = out.toByteArray()
             if (res.isNotEmpty()) res else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // Pure Kotlin LZO1X Decompressor
+    private fun decompressLzo1x(src: ByteArray, expectedSize: Int): ByteArray? {
+        if (src.isEmpty()) return null
+        return try {
+            val outCap = if (expectedSize > 0) expectedSize + 64 else src.size * 6 + 1024
+            val out = ByteArray(outCap)
+            var ip = 0
+            var op = 0
+            var t: Int
+            var mPos: Int
+
+            val first = src[ip].toInt() and 0xFF
+            if (first > 17) {
+                t = first - 17
+                ip++
+                if (t < 4) {
+                    while (t-- > 0) out[op++] = src[ip++]
+                } else {
+                    while (t-- > 0) out[op++] = src[ip++]
+                }
+            }
+
+            loop@ while (ip < src.size) {
+                t = src[ip++].toInt() and 0xFF
+                if (t >= 16) {
+                    // Match
+                } else {
+                    if (t == 0) {
+                        while (ip < src.size && src[ip] == 0.toByte()) {
+                            t += 255
+                            ip++
+                        }
+                        if (ip >= src.size) break@loop
+                        t += 15 + (src[ip++].toInt() and 0xFF)
+                    }
+                    var lit = t + 3
+                    while (lit-- > 0 && ip < src.size && op < out.size) {
+                        out[op++] = src[ip++]
+                    }
+                    if (ip >= src.size) break@loop
+                    t = src[ip++].toInt() and 0xFF
+                    if (t < 16) {
+                        mPos = op - (1 + 0x0800) - (t shr 2) - ((src[ip++].toInt() and 0xFF) shl 2)
+                        if (mPos < 0) return null
+                        out[op++] = out[mPos++]
+                        out[op++] = out[mPos++]
+                        out[op++] = out[mPos++]
+                        var trail = t and 3
+                        while (trail-- > 0 && ip < src.size) out[op++] = src[ip++]
+                        continue@loop
+                    }
+                }
+
+                while (true) {
+                    if (t >= 64) {
+                        mPos = op - 1 - ((t shr 2) and 7) - ((src[ip++].toInt() and 0xFF) shl 3)
+                        t = (t shr 5) - 1
+                    } else if (t >= 32) {
+                        t = t and 31
+                        if (t == 0) {
+                            while (ip < src.size && src[ip] == 0.toByte()) {
+                                t += 255
+                                ip++
+                            }
+                            if (ip >= src.size) break@loop
+                            t += 31 + (src[ip++].toInt() and 0xFF)
+                        }
+                        val b0 = src[ip++].toInt() and 0xFF
+                        val b1 = src[ip++].toInt() and 0xFF
+                        mPos = op - 1 - ((b0 shr 2) + (b1 shl 6))
+                        t += 2
+                    } else if (t >= 16) {
+                        mPos = op - ((t and 8) shl 11)
+                        t = t and 7
+                        if (t == 0) {
+                            while (ip < src.size && src[ip] == 0.toByte()) {
+                                t += 255
+                                ip++
+                            }
+                            if (ip >= src.size) break@loop
+                            t += 7 + (src[ip++].toInt() and 0xFF)
+                        }
+                        val b0 = src[ip++].toInt() and 0xFF
+                        val b1 = src[ip++].toInt() and 0xFF
+                        mPos -= ((b0 shr 2) + (b1 shl 6))
+                        if (mPos == op) break@loop // EOF marker
+                        mPos -= 0x4000
+                        t += 2
+                    } else {
+                        mPos = op - 1 - (t shr 2) - ((src[ip++].toInt() and 0xFF) shl 2)
+                        if (mPos < 0) return null
+                        out[op++] = out[mPos++]
+                        out[op++] = out[mPos++]
+                        var trail = t and 3
+                        while (trail-- > 0 && ip < src.size) out[op++] = src[ip++]
+                        break
+                    }
+
+                    if (mPos < 0 || op + t > out.size) return null
+                    var matchLen = t
+                    while (matchLen-- > 0) {
+                        out[op++] = out[mPos++]
+                    }
+
+                    val prevByte = src[ip - 2].toInt() and 3
+                    if (prevByte == 0) break
+                    var trail = prevByte
+                    while (trail-- > 0 && ip < src.size) out[op++] = src[ip++]
+                    if (ip >= src.size) break@loop
+                    t = src[ip++].toInt() and 0xFF
+                }
+            }
+            out.copyOf(op)
         } catch (_: Exception) {
             null
         }
@@ -698,10 +830,66 @@ class DictionaryEngine(private val context: Context) {
         return out
     }
 
+    // Pure Kotlin RIPEMD-128 Hash implementation for MDict v2 encryption
     private fun ripemd128(msg: ByteArray): ByteArray {
-        val md = runCatching { MessageDigest.getInstance("RIPEMD128") }.getOrNull()
-        if (md != null) return md.digest(msg)
-        return MessageDigest.getInstance("MD5").digest(msg)
+        val ml = msg.size.toLong() * 8L
+        val padLen = ((56 - (msg.size + 1) % 64) + 64) % 64
+        val totalLen = msg.size + 1 + padLen + 8
+        val padded = ByteArray(totalLen)
+        System.arraycopy(msg, 0, padded, 0, msg.size)
+        padded[msg.size] = 0x80.toByte()
+        ByteBuffer.wrap(padded, totalLen - 8, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(ml)
+
+        var h0 = 0x67452301
+        var h1 = 0xefcdab89.toInt()
+        var h2 = 0x98badcfe.toInt()
+        var h3 = 0x10325476
+
+        val r1 = intArrayOf(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 7,4,13,1,10,6,15,3,12,0,9,5,2,14,11,8, 3,10,14,4,9,15,8,1,2,7,0,6,13,11,5,12, 1,9,11,10,0,8,12,4,13,3,7,15,14,5,6,2)
+        val r2 = intArrayOf(5,14,7,0,9,2,11,4,13,6,15,8,1,10,3,12, 6,11,3,7,0,13,5,10,14,15,8,12,4,9,1,2, 15,5,1,3,7,14,6,9,11,8,12,2,10,0,4,13, 8,6,4,1,3,11,15,0,5,12,2,13,9,7,10,14)
+        val s1 = intArrayOf(11,14,15,12,5,8,7,9,11,13,14,15,6,7,9,8, 7,6,8,13,11,9,7,15,7,12,15,9,11,7,13,12, 11,13,6,7,14,9,13,15,14,8,13,6,5,12,7,5, 11,12,14,15,14,15,9,8,9,14,5,6,8,6,5,12)
+        val s2 = intArrayOf(8,9,9,11,13,15,15,5,7,7,8,11,14,14,12,6, 9,13,15,7,12,8,9,11,7,7,12,7,6,15,13,11, 9,7,15,11,8,6,6,14,12,13,5,14,13,13,7,5, 15,5,8,11,14,14,6,14,6,9,12,9,12,5,15,8)
+
+        fun rol(x: Int, n: Int) = (x shl n) or (x ushr (32 - n))
+        fun f(j: Int, x: Int, y: Int, z: Int): Int = when (j) {
+            in 0..15 -> x xor y xor z
+            in 16..31 -> (x and y) or (x.inv() and z)
+            in 32..47 -> (x or y.inv()) xor z
+            else -> (x and z) or (y and z.inv())
+        }
+        fun k1(j: Int): Int = when (j) {
+            in 0..15 -> 0x00000000
+            in 16..31 -> 0x5a827999
+            in 32..47 -> 0x6ed9eba1
+            else -> 0x8f1bbcdc.toInt()
+        }
+        fun k2(j: Int): Int = when (j) {
+            in 0..15 -> 0x50a28be6
+            in 16..31 -> 0x5c4dd124
+            in 32..47 -> 0x6d703ef3
+            else -> 0x00000000
+        }
+
+        val x = IntArray(16)
+        val buf = ByteBuffer.wrap(padded).order(ByteOrder.LITTLE_ENDIAN)
+        for (offset in 0 until totalLen step 64) {
+            for (i in 0..15) x[i] = buf.getInt(offset + i * 4)
+            var al = h0; var bl = h1; var cl = h2; var dl = h3
+            var ar = h0; var br = h1; var cr = h2; var dr = h3
+            for (j in 0..63) {
+                var t = rol(al + f(j, bl, cl, dl) + x[r1[j]] + k1(j), s1[j])
+                al = dl; dl = cl; cl = bl; bl = t
+                t = rol(ar + f(63 - j, br, cr, dr) + x[r2[j]] + k2(j), s2[j])
+                ar = dr; dr = cr; cr = br; br = t
+            }
+            val t = h1 + cl + dr
+            h1 = h2 + dl + ar
+            h2 = h3 + al + br
+            h3 = h0 + bl + cr
+            h0 = t
+        }
+        return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(h0).putInt(h1).putInt(h2).putInt(h3).array()
     }
 
     private fun isGarbage(s: String): Boolean {
