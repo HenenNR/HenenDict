@@ -1,6 +1,8 @@
 package com.henen.dict
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.documentfile.provider.DocumentFile
@@ -36,6 +38,7 @@ data class DictSource(
     val name: String,
     val format: String,
     var enabled: Boolean = true,
+    var entryCount: Int = 0,
     val entries: MutableList<DictEntryRef> = mutableListOf(),
     val warnings: MutableList<String> = mutableListOf(),
     val recordBlocksMeta: MutableList<RecordBlockMeta> = mutableListOf()
@@ -49,7 +52,223 @@ data class RecordBlockMeta(
     val streamEnd: Long
 )
 
+private class DictIndexDb(context: Context) :
+    SQLiteOpenHelper(context, "henendict_index.db", null, 1) {
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS dict_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                format TEXT NOT NULL,
+                uri TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                entry_count INTEGER NOT NULL DEFAULT 0,
+                warnings TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS dict_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dict_name TEXT NOT NULL,
+                format TEXT NOT NULL,
+                word TEXT NOT NULL,
+                word_lower TEXT NOT NULL,
+                source_uri TEXT NOT NULL,
+                record_start INTEGER NOT NULL DEFAULT 0,
+                record_length INTEGER NOT NULL DEFAULT 0,
+                charset_name TEXT NOT NULL DEFAULT 'UTF-8',
+                inline_html TEXT
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_word_lower ON dict_entries(word_lower)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_dict_name ON dict_entries(dict_name)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("DROP TABLE IF EXISTS dict_entries")
+        db.execSQL("DROP TABLE IF EXISTS dict_sources")
+        onCreate(db)
+    }
+
+    fun clearAll() {
+        writableDatabase.execSQL("DELETE FROM dict_entries")
+        writableDatabase.execSQL("DELETE FROM dict_sources")
+    }
+
+    fun insertSourceAndEntries(source: DictSource) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val warnStr = source.warnings.joinToString("\n")
+            val insSrc = db.compileStatement(
+                "INSERT INTO dict_sources(name, format, uri, enabled, entry_count, warnings) VALUES(?, ?, ?, ?, ?, ?)"
+            )
+            insSrc.bindString(1, source.name)
+            insSrc.bindString(2, source.format)
+            insSrc.bindString(3, source.uri.toString())
+            insSrc.bindLong(4, if (source.enabled) 1L else 0L)
+            insSrc.bindLong(5, source.entries.size.toLong())
+            insSrc.bindString(6, warnStr)
+            insSrc.executeInsert()
+            insSrc.close()
+
+            if (source.entries.isNotEmpty()) {
+                val insEntry = db.compileStatement(
+                    """
+                    INSERT INTO dict_entries(
+                        dict_name, format, word, word_lower, source_uri,
+                        record_start, record_length, charset_name, inline_html
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """.trimIndent()
+                )
+                for (e in source.entries) {
+                    insEntry.clearBindings()
+                    insEntry.bindString(1, e.dictName)
+                    insEntry.bindString(2, e.format)
+                    insEntry.bindString(3, e.word)
+                    insEntry.bindString(4, e.word.lowercase(Locale.ROOT))
+                    insEntry.bindString(5, e.sourceUri.toString())
+                    insEntry.bindLong(6, e.recordStart)
+                    insEntry.bindLong(7, e.recordLength.toLong())
+                    insEntry.bindString(8, e.charsetName)
+                    if (e.inlineHtml != null) {
+                        insEntry.bindString(9, e.inlineHtml)
+                    } else {
+                        insEntry.bindNull(9)
+                    }
+                    insEntry.executeInsert()
+                }
+                insEntry.close()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun updateSourceEnabled(dictName: String, enabled: Boolean) {
+        val stmt = writableDatabase.compileStatement(
+            "UPDATE dict_sources SET enabled = ? WHERE name = ?"
+        )
+        stmt.bindLong(1, if (enabled) 1L else 0L)
+        stmt.bindString(2, dictName)
+        stmt.executeUpdateDelete()
+        stmt.close()
+    }
+
+    fun loadSavedSources(): List<DictSource> {
+        val list = mutableListOf<DictSource>()
+        readableDatabase.rawQuery(
+            "SELECT name, format, uri, enabled, entry_count, warnings FROM dict_sources ORDER BY id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val name = c.getString(0)
+                val fmt = c.getString(1)
+                val uri = Uri.parse(c.getString(2))
+                val enabled = c.getInt(3) != 0
+                val count = c.getInt(4)
+                val warns = c.getString(5)
+                    .split("\n")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toMutableList()
+                list.add(
+                    DictSource(
+                        uri = uri,
+                        name = name,
+                        format = fmt,
+                        enabled = enabled,
+                        entryCount = count,
+                        warnings = warns
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun totalActiveEntries(): Int {
+        readableDatabase.rawQuery(
+            """
+            SELECT COUNT(*) FROM dict_entries e
+            INNER JOIN dict_sources s ON e.dict_name = s.name
+            WHERE s.enabled = 1
+            """.trimIndent(),
+            null
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun searchEntries(query: String, dictFilter: String?, limit: Int = 120): List<DictEntryRef> {
+        val q = query.trim().lowercase(Locale.ROOT)
+        val results = mutableListOf<DictEntryRef>()
+        val db = readableDatabase
+
+        val dictClause = if (!dictFilter.isNullOrBlank()) " AND e.dict_name = ?" else ""
+        val baseWhere = " FROM dict_entries e INNER JOIN dict_sources s ON e.dict_name = s.name WHERE s.enabled = 1$dictClause"
+
+        fun addRows(sql: String, args: Array<String>) {
+            if (results.size >= limit) return
+            db.rawQuery(sql, args).use { c ->
+                while (c.moveToNext() && results.size < limit) {
+                    results.add(
+                        DictEntryRef(
+                            word = c.getString(0),
+                            dictName = c.getString(1),
+                            format = c.getString(2),
+                            sourceUri = Uri.parse(c.getString(3)),
+                            recordStart = c.getLong(4),
+                            recordLength = c.getInt(5),
+                            charsetName = c.getString(6),
+                            inlineHtml = if (c.isNull(7)) null else c.getString(7)
+                        )
+                    )
+                }
+            }
+        }
+
+        val cols = "SELECT e.word, e.dict_name, e.format, e.source_uri, e.record_start, e.record_length, e.charset_name, e.inline_html"
+
+        if (q.isEmpty()) {
+            val args = if (!dictFilter.isNullOrBlank()) arrayOf(dictFilter) else emptyArray()
+            addRows("$cols$baseWhere ORDER BY e.id ASC LIMIT ?", args + limit.toString())
+            return results
+        }
+
+        val exactArgs = if (!dictFilter.isNullOrBlank()) arrayOf(q, dictFilter) else arrayOf(q)
+        addRows("$cols$baseWhere AND e.word_lower = ? LIMIT 30", exactArgs)
+
+        val prefixArgs = if (!dictFilter.isNullOrBlank()) arrayOf("$q%", q, dictFilter) else arrayOf("$q%", q)
+        addRows("$cols$baseWhere AND e.word_lower LIKE ? AND e.word_lower != ? LIMIT 60", prefixArgs)
+
+        val containsArgs = if (!dictFilter.isNullOrBlank()) arrayOf("%$q%", "$q%", dictFilter) else arrayOf("%$q%", "$q%")
+        addRows("$cols$baseWhere AND e.word_lower LIKE ? AND e.word_lower NOT LIKE ? LIMIT 50", containsArgs)
+
+        return results
+    }
+}
+
 class DictionaryEngine(private val context: Context) {
+
+    private val dbHelper by lazy { DictIndexDb(context) }
+
+    fun getSavedSources(): List<DictSource> = dbHelper.loadSavedSources()
+
+    fun getTotalActiveEntries(): Int = dbHelper.totalActiveEntries()
+
+    fun searchEntries(query: String, dictFilter: String?, limit: Int = 120): List<DictEntryRef> =
+        dbHelper.searchEntries(query, dictFilter, limit)
+
+    fun setDictionaryEnabled(dictName: String, enabled: Boolean) {
+        dbHelper.updateSourceEnabled(dictName, enabled)
+    }
 
     fun scanAndIndex(
         rootDoc: DocumentFile,
@@ -77,6 +296,8 @@ class DictionaryEngine(private val context: Context) {
             }
         }
 
+        dbHelper.clearAll()
+
         val sources = mutableListOf<DictSource>()
         val supportedExts = setOf("mdx", "dsl", "dz", "ifo", "json", "tsv", "csv", "txt", "html", "htm")
 
@@ -98,19 +319,26 @@ class DictionaryEngine(private val context: Context) {
             onProgress("Indexing $title ($ext)...")
             val warnings = mutableListOf<String>()
             val blocksMeta = mutableListOf<RecordBlockMeta>()
-            val refs = parseSource(file, title, ext, allFiles, warnings, blocksMeta)
+            val refs = runCatching {
+                parseSource(file, title, ext, allFiles, warnings, blocksMeta)
+            }.getOrElse { err ->
+                warnings.add("$title: ${err.message ?: "unexpected parse error"}")
+                emptyList()
+            }
 
-            sources.add(
-                DictSource(
-                    uri = file.uri,
-                    name = title,
-                    format = ext.uppercase(Locale.ROOT),
-                    enabled = true,
-                    entries = refs.toMutableList(),
-                    warnings = warnings,
-                    recordBlocksMeta = blocksMeta
-                )
+            val src = DictSource(
+                uri = file.uri,
+                name = title,
+                format = ext.uppercase(Locale.ROOT),
+                enabled = true,
+                entryCount = refs.size,
+                entries = refs.toMutableList(),
+                warnings = warnings,
+                recordBlocksMeta = blocksMeta
             )
+            dbHelper.insertSourceAndEntries(src)
+            src.entries.clear()
+            sources.add(src)
         }
 
         return Triple(sources, cssList, mediaMap)
@@ -144,9 +372,12 @@ class DictionaryEngine(private val context: Context) {
         mediaMap: Map<String, Uri>
     ): String {
         if (entry.recordLength <= 0) {
-            return "<p><b>${escapeHtml(entry.word)}</b><br>No definition body found.</p>"
+            return "<p><b>${escapeHtml(entry.word)}</b><br>No definition body found in this entry.</p>"
         }
         val channel = fis.channel
+        if (entry.recordStart < 0 || entry.recordStart >= channel.size()) {
+            return "<p><b>${escapeHtml(entry.word)}</b><br>Offset out of bounds.</p>"
+        }
         channel.position(entry.recordStart)
         val buf = ByteBuffer.allocate(entry.recordLength.coerceIn(1, 2_000_000))
         while (buf.hasRemaining()) {
@@ -202,7 +433,8 @@ class DictionaryEngine(private val context: Context) {
     }
 
     private fun collectFiles(dir: DocumentFile, out: MutableList<DocumentFile>) {
-        for (child in dir.listFiles()) {
+        val children = runCatching { dir.listFiles() }.getOrElse { emptyArray() }
+        for (child in children) {
             if (child.isDirectory) {
                 collectFiles(child, out)
             } else if (child.isFile) {
@@ -326,7 +558,7 @@ class DictionaryEngine(private val context: Context) {
                             keyIndexRaw = keyIndexRaw.copyOfRange(0, 8) + decBody
                         }
 
-                        val keyIndexDecomp = decodeMdxBlock(keyIndexRaw, keyIndexDecompLen.toInt())
+                        val keyIndexDecomp = decodeMdxBlock(keyIndexRaw, keyIndexDecompLen.toInt().coerceAtMost(16_000_000))
                         if (keyIndexDecomp != null) {
                             var kiPos = 0
                             val kiBuf = ByteBuffer.wrap(keyIndexDecomp).order(ByteOrder.BIG_ENDIAN)
@@ -334,10 +566,10 @@ class DictionaryEngine(private val context: Context) {
                                 if (kiPos + 8 > keyIndexDecomp.size) break
                                 kiPos += 8
                                 if (kiPos + 2 > keyIndexDecomp.size) break
-                                val firstLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
+                                val firstLen = ((kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit).coerceAtMost(4096)
                                 kiPos += 2 + firstLen + unit
                                 if (kiPos + 2 > keyIndexDecomp.size) break
-                                val lastLen = (kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit
+                                val lastLen = ((kiBuf.getShort(kiPos).toInt() and 0xFFFF) * unit).coerceAtMost(4096)
                                 kiPos += 2 + lastLen + unit
                                 if (kiPos + 16 > keyIndexDecomp.size) break
                                 val cSz = kiBuf.getLong(kiPos)
@@ -351,7 +583,7 @@ class DictionaryEngine(private val context: Context) {
                 }
 
                 if (blockCompSizes.isEmpty()) {
-                    val infoBytesLen = if (isV2) (numKeyBlocks * 32).toInt() else (numKeyBlocks * 8).toInt()
+                    val infoBytesLen = ((if (isV2) numKeyBlocks * 32 else numKeyBlocks * 8)).coerceAtMost(16_000_000L).toInt()
                     val infoRaw = readExact(ch, pos, infoBytesLen)
                     if (infoRaw != null) {
                         pos += infoRaw.size
@@ -374,16 +606,16 @@ class DictionaryEngine(private val context: Context) {
                 for (i in blockCompSizes.indices) {
                     val cSz = blockCompSizes[i].toInt()
                     val dSz = blockDecompSizes[i].toInt()
-                    if (cSz <= 0 || pos + cSz > fileSize) continue
+                    if (cSz <= 0 || cSz > 20_000_000 || pos + cSz > fileSize) continue
                     val rawBlock = readExact(ch, pos, cSz)
                     pos += cSz
                     if (rawBlock == null) continue
-                    val decBlock = decodeMdxBlock(rawBlock, dSz) ?: continue
+                    val decBlock = decodeMdxBlock(rawBlock, dSz.coerceAtMost(24_000_000)) ?: continue
                     extractKeyOffsets(decBlock, isV2, charset, rawKeys)
                 }
 
                 if (rawKeys.isEmpty()) {
-                    warnings.add("$title: failed to extract keys (enc=$encryptedFlag, ver=$versionStr)")
+                    warnings.add("$title: no keys decoded (enc=$encryptedFlag, ver=$versionStr)")
                     return emptyList()
                 }
 
@@ -399,8 +631,8 @@ class DictionaryEngine(private val context: Context) {
                 }
                 pos += recHdrRaw.size
                 val rh = ByteBuffer.wrap(recHdrRaw).order(ByteOrder.BIG_ENDIAN)
-                val recNumBlocks = if (isV2) rh.long.toInt() else rh.int
-                val recIndexBytes = if (isV2) rh.long.toInt() else rh.int
+                val recNumBlocks = (if (isV2) rh.long else rh.int.toLong()).coerceAtMost(500_000L).toInt()
+                val recIndexBytes = (if (isV2) rh.long else rh.int.toLong()).coerceAtMost(16_000_000L).toInt()
 
                 val recInfoRaw = if (recIndexBytes > 0) readExact(ch, pos, recIndexBytes) else null
                 pos += recInfoRaw?.size ?: 0
@@ -419,18 +651,18 @@ class DictionaryEngine(private val context: Context) {
 
                 var streamCursor = 0L
                 val tempDir = File(context.cacheDir, "mdx_cache").apply { mkdirs() }
-                val cacheFile = File(tempDir, "${title.hashCode()}_${fileSize}_v2.bin")
+                val cacheFile = File(tempDir, "${title.hashCode()}_${fileSize}_v4.bin")
 
                 if (!cacheFile.exists() || cacheFile.length() == 0L) {
                     FileOutputStream(cacheFile).use { fos ->
                         for ((cSzL, dSzL) in recPairs) {
                             val cSz = cSzL.toInt()
                             val dSz = dSzL.toInt()
-                            if (cSz <= 0 || pos + cSz > fileSize) continue
+                            if (cSz <= 0 || cSz > 20_000_000 || pos + cSz > fileSize) continue
                             val rawRec = readExact(ch, pos, cSz)
                             pos += cSz
                             if (rawRec == null) continue
-                            val decRec = decodeMdxBlock(rawRec, dSz) ?: continue
+                            val decRec = decodeMdxBlock(rawRec, dSz.coerceAtMost(24_000_000)) ?: continue
                             fos.write(decRec)
                             val startOff = streamCursor
                             streamCursor += decRec.size.toLong()
@@ -618,9 +850,9 @@ class DictionaryEngine(private val context: Context) {
         val payload = rawBlock.copyOfRange(8, rawBlock.size)
         return when (compType) {
             0 -> payload
-            1 -> decompressLzo1x(payload, expectedDecompSize)
+            1 -> decompressLzo1xSafe(payload, expectedDecompSize)
             2 -> inflateZlib(payload, expectedDecompSize)
-            else -> inflateZlib(payload, expectedDecompSize) ?: decompressLzo1x(payload, expectedDecompSize)
+            else -> inflateZlib(payload, expectedDecompSize) ?: decompressLzo1xSafe(payload, expectedDecompSize)
         }
     }
 
@@ -628,9 +860,10 @@ class DictionaryEngine(private val context: Context) {
         return try {
             val inflater = Inflater()
             inflater.setInput(data)
-            val out = ByteArrayOutputStream(if (expectedSize > 0) expectedSize else data.size * 2)
+            val cap = expectedSize.coerceIn(1024, 24_000_000)
+            val out = ByteArrayOutputStream(cap)
             val buf = ByteArray(8192)
-            while (!inflater.finished()) {
+            while (!inflater.finished() && out.size() < 24_000_000) {
                 val n = inflater.inflate(buf)
                 if (n == 0 && (inflater.needsInput() || inflater.needsDictionary())) break
                 out.write(buf, 0, n)
@@ -643,33 +876,37 @@ class DictionaryEngine(private val context: Context) {
         }
     }
 
-    // Pure Kotlin LZO1X Decompressor
-    private fun decompressLzo1x(src: ByteArray, expectedSize: Int): ByteArray? {
+    private fun decompressLzo1xSafe(src: ByteArray, expectedSize: Int): ByteArray? {
         if (src.isEmpty()) return null
         return try {
-            val outCap = if (expectedSize > 0) expectedSize + 64 else src.size * 6 + 1024
-            val out = ByteArray(outCap)
+            val maxOut = 24_000_000
+            val outCap = if (expectedSize > 0) expectedSize.coerceIn(256, maxOut) else (src.size * 6 + 1024).coerceIn(256, maxOut)
+            var out = ByteArray(outCap)
             var ip = 0
             var op = 0
             var t: Int
             var mPos: Int
 
+            fun ensureSpace(needed: Int): Boolean {
+                if (op + needed <= out.size) return true
+                if (out.size >= maxOut) return false
+                val newCap = ((out.size + needed) * 2).coerceAtMost(maxOut)
+                if (op + needed > newCap) return false
+                out = out.copyOf(newCap)
+                return true
+            }
+
             val first = src[ip].toInt() and 0xFF
             if (first > 17) {
                 t = first - 17
                 ip++
-                if (t < 4) {
-                    while (t-- > 0) out[op++] = src[ip++]
-                } else {
-                    while (t-- > 0) out[op++] = src[ip++]
-                }
+                if (ip + t > src.size || !ensureSpace(t)) return null
+                for (i in 0 until t) out[op++] = src[ip++]
             }
 
             loop@ while (ip < src.size) {
                 t = src[ip++].toInt() and 0xFF
-                if (t >= 16) {
-                    // Match
-                } else {
+                if (t < 16) {
                     if (t == 0) {
                         while (ip < src.size && src[ip] == 0.toByte()) {
                             t += 255
@@ -678,26 +915,28 @@ class DictionaryEngine(private val context: Context) {
                         if (ip >= src.size) break@loop
                         t += 15 + (src[ip++].toInt() and 0xFF)
                     }
-                    var lit = t + 3
-                    while (lit-- > 0 && ip < src.size && op < out.size) {
-                        out[op++] = src[ip++]
-                    }
+                    val lit = t + 3
+                    if (ip + lit > src.size || !ensureSpace(lit)) return null
+                    for (i in 0 until lit) out[op++] = src[ip++]
                     if (ip >= src.size) break@loop
                     t = src[ip++].toInt() and 0xFF
                     if (t < 16) {
+                        if (ip >= src.size) return null
                         mPos = op - (1 + 0x0800) - (t shr 2) - ((src[ip++].toInt() and 0xFF) shl 2)
-                        if (mPos < 0) return null
+                        if (mPos < 0 || !ensureSpace(6)) return null
                         out[op++] = out[mPos++]
                         out[op++] = out[mPos++]
                         out[op++] = out[mPos++]
-                        var trail = t and 3
-                        while (trail-- > 0 && ip < src.size) out[op++] = src[ip++]
+                        val trail = t and 3
+                        if (ip + trail > src.size || !ensureSpace(trail)) return null
+                        for (i in 0 until trail) out[op++] = src[ip++]
                         continue@loop
                     }
                 }
 
                 while (true) {
                     if (t >= 64) {
+                        if (ip >= src.size) return null
                         mPos = op - 1 - ((t shr 2) and 7) - ((src[ip++].toInt() and 0xFF) shl 3)
                         t = (t shr 5) - 1
                     } else if (t >= 32) {
@@ -710,6 +949,7 @@ class DictionaryEngine(private val context: Context) {
                             if (ip >= src.size) break@loop
                             t += 31 + (src[ip++].toInt() and 0xFF)
                         }
+                        if (ip + 2 > src.size) return null
                         val b0 = src[ip++].toInt() and 0xFF
                         val b1 = src[ip++].toInt() and 0xFF
                         mPos = op - 1 - ((b0 shr 2) + (b1 shl 6))
@@ -725,37 +965,41 @@ class DictionaryEngine(private val context: Context) {
                             if (ip >= src.size) break@loop
                             t += 7 + (src[ip++].toInt() and 0xFF)
                         }
+                        if (ip + 2 > src.size) return null
                         val b0 = src[ip++].toInt() and 0xFF
                         val b1 = src[ip++].toInt() and 0xFF
                         mPos -= ((b0 shr 2) + (b1 shl 6))
-                        if (mPos == op) break@loop // EOF marker
+                        if (mPos == op) break@loop
                         mPos -= 0x4000
                         t += 2
                     } else {
+                        if (ip >= src.size) return null
                         mPos = op - 1 - (t shr 2) - ((src[ip++].toInt() and 0xFF) shl 2)
-                        if (mPos < 0) return null
+                        if (mPos < 0 || !ensureSpace(5)) return null
                         out[op++] = out[mPos++]
                         out[op++] = out[mPos++]
-                        var trail = t and 3
-                        while (trail-- > 0 && ip < src.size) out[op++] = src[ip++]
+                        val trail = t and 3
+                        if (ip + trail > src.size || !ensureSpace(trail)) return null
+                        for (i in 0 until trail) out[op++] = src[ip++]
                         break
                     }
 
-                    if (mPos < 0 || op + t > out.size) return null
-                    var matchLen = t
-                    while (matchLen-- > 0) {
+                    if (mPos < 0 || t <= 0 || t > 1_000_000 || !ensureSpace(t + 8)) return null
+                    for (i in 0 until t) {
+                        if (mPos >= out.size) return null
                         out[op++] = out[mPos++]
                     }
 
+                    if (ip < 2) return null
                     val prevByte = src[ip - 2].toInt() and 3
                     if (prevByte == 0) break
-                    var trail = prevByte
-                    while (trail-- > 0 && ip < src.size) out[op++] = src[ip++]
+                    if (ip + prevByte > src.size || !ensureSpace(prevByte)) return null
+                    for (i in 0 until prevByte) out[op++] = src[ip++]
                     if (ip >= src.size) break@loop
                     t = src[ip++].toInt() and 0xFF
                 }
             }
-            out.copyOf(op)
+            if (op > 0) out.copyOf(op) else null
         } catch (_: Exception) {
             null
         }
@@ -830,7 +1074,6 @@ class DictionaryEngine(private val context: Context) {
         return out
     }
 
-    // Pure Kotlin RIPEMD-128 Hash implementation for MDict v2 encryption
     private fun ripemd128(msg: ByteArray): ByteArray {
         val ml = msg.size.toLong() * 8L
         val padLen = ((56 - (msg.size + 1) % 64) + 64) % 64
@@ -901,7 +1144,7 @@ class DictionaryEngine(private val context: Context) {
     }
 
     private fun readExact(ch: FileChannel, pos: Long, len: Int): ByteArray? {
-        if (len <= 0 || pos < 0 || pos + len > ch.size()) return null
+        if (len <= 0 || len > 24_000_000 || pos < 0 || pos + len > ch.size()) return null
         ch.position(pos)
         val buf = ByteBuffer.allocate(len)
         while (buf.hasRemaining()) {
