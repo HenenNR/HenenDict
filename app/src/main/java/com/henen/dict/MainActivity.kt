@@ -48,13 +48,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val engine by lazy { DictionaryEngine(this) }
 
     private val dictSources = mutableListOf<DictSource>()
-    private val allEntries = mutableListOf<DictEntryRef>()
     private val filteredEntries = mutableListOf<DictEntryRef>()
     private val historyList = mutableListOf<String>()
     private val favoriteWords = linkedSetOf<String>()
     private val cssRulesList = mutableListOf<String>()
     private val mediaUriMap = linkedMapOf<String, Uri>()
 
+    private var activeEntryCount = 0
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -101,11 +101,29 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         buildUi()
         applyTheme()
 
-        val savedUriStr = prefs.getString("tree_uri", null)
-        if (!savedUriStr.isNullOrBlank()) {
-            indexDictionariesFromUri(Uri.parse(savedUriStr))
-        } else {
-            showWelcomeHtml()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val savedSources = runCatching { engine.getSavedSources() }.getOrDefault(emptyList())
+            val totalActive = runCatching { engine.getTotalActiveEntries() }.getOrDefault(0)
+            withContext(Dispatchers.Main) {
+                dictSources.clear()
+                dictSources.addAll(savedSources)
+                activeEntryCount = totalActive
+                refreshDictChips()
+                if (dictSources.isNotEmpty()) {
+                    val warnCount = dictSources.sumOf { it.warnings.size }
+                    statusText.text = if (warnCount > 0) {
+                        "Ready: ${dictSources.size} dicts ($activeEntryCount entries) • $warnCount notices"
+                    } else {
+                        "Ready: ${dictSources.size} dicts ($activeEntryCount entries)"
+                    }
+                    performSearch(searchInput.text.toString(), openFirstIfExact = false)
+                    if (filteredEntries.isNotEmpty() && searchInput.text.toString().isBlank()) {
+                        displayEntry(filteredEntries.first())
+                    }
+                } else {
+                    showWelcomeHtml()
+                }
+            }
         }
 
         handleIncomingIntent(intent)
@@ -347,7 +365,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         rootLayout.addView(chipsScroll)
 
         statusText = TextView(this).apply {
-            text = "Select dictionary folder to load dictionaries"
+            text = "Tap FOLDER to select your dictionary folder"
             textSize = 12.5f
             setPadding(px(4), px(6), px(4), px(6))
         }
@@ -506,10 +524,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
 
-        addChip("All (${allEntries.size})", null)
+        addChip("All ($activeEntryCount)", null)
         for (src in dictSources) {
             if (src.enabled) {
-                addChip("${src.name} (${src.entries.size})", src.name)
+                addChip("${src.name} (${src.entryCount})", src.name)
             }
         }
     }
@@ -565,8 +583,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 <h3>HenenDict Ready</h3>
                 <p>Tap <b>FOLDER</b> to select your dictionary folder (.mdx, .dsl, .dsl.dz, .ifo/.idx/.dict, .json, .tsv, .txt).</p>
                 <ul>
-                    <li>All discovered dictionaries are indexed and enabled automatically with no limit.</li>
-                    <li>Type in the search box and press Search on your keyboard to find matching headwords.</li>
+                    <li>Indexed entries are stored in a local database for fast search and stable memory usage.</li>
+                    <li>Type in the search box to match headwords across all enabled dictionaries.</li>
                     <li>Tap any word inside a definition to look it up when Click-to-Lookup is enabled.</li>
                 </ul>
             </body>
@@ -595,6 +613,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             }
 
+            val totalActive = engine.getTotalActiveEntries()
+
             withContext(Dispatchers.Main) {
                 cssRulesList.clear()
                 cssRulesList.addAll(cssList)
@@ -602,76 +622,54 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 mediaUriMap.putAll(mediaMap)
                 dictSources.clear()
                 dictSources.addAll(sources)
+                activeEntryCount = totalActive
                 selectedDictFilter = null
-                rebuildEntriesIndex()
                 refreshDictChips()
 
                 val warnCount = dictSources.sumOf { it.warnings.size }
                 statusText.text = if (warnCount > 0) {
-                    "Indexed ${dictSources.size} dicts (${allEntries.size} entries) • $warnCount format notices"
+                    "Indexed ${dictSources.size} dicts ($activeEntryCount entries) • $warnCount format notices"
                 } else {
-                    "Indexed ${dictSources.size} dicts (${allEntries.size} entries)"
+                    "Indexed ${dictSources.size} dicts ($activeEntryCount entries)"
                 }
 
                 val q = searchInput.text.toString().trim()
                 if (q.isNotEmpty()) {
                     performSearch(q, openFirstIfExact = true)
-                } else if (allEntries.isNotEmpty()) {
-                    performSearch("", openFirstIfExact = false)
-                    displayEntry(allEntries.first())
                 } else {
-                    showWelcomeHtml()
+                    performSearch("", openFirstIfExact = false)
+                    if (filteredEntries.isNotEmpty()) {
+                        displayEntry(filteredEntries.first())
+                    } else {
+                        showWelcomeHtml()
+                    }
                 }
-            }
-        }
-    }
-
-    private fun rebuildEntriesIndex() {
-        allEntries.clear()
-        for (src in dictSources) {
-            if (src.enabled) {
-                allEntries.addAll(src.entries)
             }
         }
     }
 
     private fun performSearch(query: String, openFirstIfExact: Boolean) {
-        val q = query.trim().lowercase(Locale.ROOT)
-        filteredEntries.clear()
+        val q = query.trim()
+        val filter = selectedDictFilter
+        lifecycleScope.launch(Dispatchers.IO) {
+            val matches = runCatching { engine.searchEntries(q, filter, limit = 120) }
+                .getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                filteredEntries.clear()
+                filteredEntries.addAll(matches)
+                resultsListView.requestLayout()
+                resultsAdapter.notifyDataSetChanged()
 
-        val sourcePool = if (selectedDictFilter != null) {
-            allEntries.filter { it.dictName == selectedDictFilter }
-        } else {
-            allEntries
-        }
-
-        if (q.isEmpty()) {
-            filteredEntries.addAll(sourcePool)
-        } else {
-            val exact = mutableListOf<DictEntryRef>()
-            val prefix = mutableListOf<DictEntryRef>()
-            val contains = mutableListOf<DictEntryRef>()
-
-            for (entry in sourcePool) {
-                val lw = entry.word.lowercase(Locale.ROOT)
-                when {
-                    lw == q -> exact.add(entry)
-                    lw.startsWith(q) -> prefix.add(entry)
-                    lw.contains(q) -> contains.add(entry)
+                if (openFirstIfExact && q.isNotEmpty()) {
+                    val exact = filteredEntries.firstOrNull {
+                        it.word.equals(q, ignoreCase = true)
+                    } ?: filteredEntries.firstOrNull()
+                    if (exact != null) {
+                        displayEntry(exact)
+                    }
                 }
             }
-
-            filteredEntries.addAll(exact)
-            filteredEntries.addAll(prefix)
-            filteredEntries.addAll(contains)
-
-            if (openFirstIfExact && exact.isNotEmpty()) {
-                displayEntry(exact.first())
-            }
         }
-
-        resultsListView.requestLayout()
-        resultsAdapter.notifyDataSetChanged()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -783,7 +781,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         val names = dictSources.map { src ->
             val warnTag = if (src.warnings.isNotEmpty()) " [Notice]" else ""
-            "${src.name} [${src.format}] (${src.entries.size})$warnTag"
+            "${src.name} [${src.format}] (${src.entryCount})$warnTag"
         }.toTypedArray()
         val checked = dictSources.map { it.enabled }.toBooleanArray()
 
@@ -793,10 +791,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 dictSources[index].enabled = isChecked
             }
             .setPositiveButton("Apply") { _, _ ->
-                rebuildEntriesIndex()
-                refreshDictChips()
-                performSearch(searchInput.text.toString(), openFirstIfExact = false)
-                statusText.text = "Active entries: ${allEntries.size}"
+                lifecycleScope.launch(Dispatchers.IO) {
+                    for (src in dictSources) {
+                        engine.setDictionaryEnabled(src.name, src.enabled)
+                    }
+                    val total = engine.getTotalActiveEntries()
+                    withContext(Dispatchers.Main) {
+                        activeEntryCount = total
+                        if (selectedDictFilter != null &&
+                            dictSources.none { it.name == selectedDictFilter && it.enabled }
+                        ) {
+                            selectedDictFilter = null
+                        }
+                        refreshDictChips()
+                        performSearch(searchInput.text.toString(), openFirstIfExact = false)
+                        statusText.text = "Active entries: $activeEntryCount"
+                    }
+                }
             }
             .setNeutralButton("Notices") { _, _ ->
                 val allWarns = dictSources.flatMap { it.warnings }
